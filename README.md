@@ -246,7 +246,7 @@ Os Módulos 3 e 5 aceitam `--dependencias`, que só verifica (e corrige o que pu
 - Lê também o motivo registrado no resumo de cada teste (`test_summary`), onde o DCGM 4 costuma colocá-lo. Falhas causadas pelo ambiente (Fabric Manager sem concluir, CUDA sem inicializar) encerram com código `1` e a mensagem `PLATAFORMA NAO PRONTA`, sem reprovar o hardware.
 - Eleva-se automaticamente para root.
 
-> Em GPUs que não são de datacenter (como a RTX PRO 6000), o DCGM tem funcionalidade limitada e alguns testes podem ser reportados como não suportados. Na primeira execução em um novo modelo, revise o JSON para confirmar quais testes rodaram.
+> Em GPUs que não são de datacenter (GeForce, Quadro e as versões Workstation da linha RTX PRO), o DCGM tem funcionalidade limitada: o diagnóstico fica restrito ao nível 1. A RTX PRO 6000 Blackwell Server Edition é GPU de datacenter e não tem essa restrição. Na primeira execução em um novo modelo, revise o JSON para confirmar quais testes rodaram.
 
 ### Módulo 3 — NCCL AllReduce
 
