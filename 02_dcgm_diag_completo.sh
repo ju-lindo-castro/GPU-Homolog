@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 2: Diagnostico DCGM Completo (v14 - verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta (Fabric Manager) separada de hardware + Gatekeeper de Saude PCIe/Hardware + Execucao como root + Avaliacao do JSON FAIL/WARN + deteccao de driver ausente + identificacao da GPU em falha + intervalo de niveis + modo --health)
+# Modulo 2: Diagnostico DCGM Completo (v15 - avisos benignos por perfil de GPU + verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta (Fabric Manager) separada de hardware + Gatekeeper de Saude PCIe/Hardware + Execucao como root + Avaliacao do JSON FAIL/WARN + deteccao de driver ausente + identificacao da GPU em falha + intervalo de niveis + modo --health)
 # Uso: ./02_dcgm_diag_completo.sh [NIVEL_MAXIMO]          niveis 1 ate NIVEL_MAXIMO (padrao: 4). Ex.: ./02_dcgm_diag_completo.sh 2
 #      ./02_dcgm_diag_completo.sh <NIVEL_MIN> <NIVEL_MAX>  intervalo de niveis. Ex.: ./02_dcgm_diag_completo.sh 3 4
 #      ./02_dcgm_diag_completo.sh --health                 apenas verifica a saude das GPUs (sem rodar o DCGM)
@@ -208,7 +208,14 @@ JQEOF
 # Classifica um aviso (WARN) como BENIGNO (registra e continua) ou MALIGNO (reprova).
 # Avisos nao catalogados sao tratados como MALIGNOS por seguranca.
 classify_warning() {
-    local msg="${1,,}"
+    local msg="${1,,}" re
+    # Mensagens catalogadas como benignas para este modelo de GPU (perfis_gpu.conf, separadas por ";")
+    if [ -n "${PERFIL_DCGM_BENIGNOS:-}" ]; then
+        re=$(echo "${PERFIL_DCGM_BENIGNOS,,}" | sed 's/;/|/g')
+        if printf '%s\n' "$msg" | grep -qE "$re"; then
+            echo "BENIGNO|Catalogado como benigno para o perfil ${PERFIL_ID} (perfis_gpu.conf)."; return
+        fi
+    fi
     case "$msg" in
         *persistence*)
             echo "BENIGNO|Persistence Mode desligado: afeta apenas o tempo de inicializacao da GPU, nao a saude do hardware." ;;
@@ -282,6 +289,8 @@ if [ "$MODE" = "health" ]; then
 fi
 
 log "--- Iniciando Diagnostico DCGM Sequencial (Niveis $MIN_LEVEL a $MAX_LEVEL) ---"
+perfil_carregar
+log "Perfil da GPU: $(perfil_resumo)"
 
 # Passo 0b: Verifica se o hardware ja nao esta degradado antes mesmo de tocar no DCGM
 if ! check_gpu_health "Pre-Check Inicial"; then

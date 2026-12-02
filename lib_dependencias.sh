@@ -252,3 +252,132 @@ dep_summary() {
     done
     echo "  Lista completa: $f"
 }
+
+# ==============================================================================
+# Perfis de GPU (perfis_gpu.conf)
+# Identificacao: antes do driver pelo ID PCI (lspci); depois do driver pelo nome (nvidia-smi), que tem
+# prioridade. O hardware detectado vale mais que o perfil: divergencias viram aviso, nao correcao silenciosa.
+# Resultado em variaveis PERFIL_* e em $BASE_DIR/inventario/perfil_gpu.txt.
+# ==============================================================================
+PERFIS_CONF="${PERFIS_CONF:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/perfis_gpu.conf}"
+_PERFIL_CAMPOS="PERFIL_ID PERFIL_DESC PERFIL_NOME_RE PERFIL_PCI_IDS PERFIL_PCI_STATUS PERFIL_CC PERFIL_CUDA_MIN PERFIL_DRIVER_MIN PERFIL_NVSWITCH PERFIL_FM_PACOTES PERFIL_NVLINK PERFIL_PCIE_GEN PERFIL_MEM_GB PERFIL_POTENCIA_W PERFIL_MIG PERFIL_DCGM_BENIGNOS"
+
+# Retorna sucesso se a versao $1 for maior ou igual a $2
+dep_version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
+
+perfil_file() { echo "${BASE_DIR:-$HOME/homologacao}/inventario/perfil_gpu.txt"; }
+
+_perfil_limpar() {
+    local v
+    for v in $_PERFIL_CAMPOS PERFIL_ORIGEM PERFIL_PCI_ENCONTRADO PERFIL_NOME_ENCONTRADO PERFIL_ALERTA PERFIL_AVISO; do printf -v "$v" '%s' ""; done
+    PERFIL_ID="generico"; PERFIL_DESC="sem perfil cadastrado (comportamento generico)"
+}
+# Carrega uma linha do arquivo de perfis nas variaveis PERFIL_*
+_perfil_set() {
+    local v i=0 vals
+    IFS='|' read -r -a vals <<< "$1"
+    for v in $_PERFIL_CAMPOS; do
+        printf -v "$v" '%s' "$(echo "${vals[$i]:-}" | sed 's/^ *//; s/ *$//')"
+        i=$((i + 1))
+    done
+    [ "$PERFIL_DCGM_BENIGNOS" = "-" ] && PERFIL_DCGM_BENIGNOS=""
+    [ "$PERFIL_FM_PACOTES" = "-" ] && PERFIL_FM_PACOTES=""
+    return 0
+}
+_perfil_linhas() { grep -vE '^[[:space:]]*(#|$)' "$PERFIS_CONF" 2>/dev/null || true; }
+# Linha do perfil cujo ID PCI e $1 (minusculo, 4 digitos)
+_perfil_por_pci() {
+    _perfil_linhas | awk -F'|' -v id="$1" '{ n = split(tolower($4), a, / +/); for (i = 1; i <= n; i++) if (a[i] == id) { print; exit } }'
+}
+# Linha do perfil cujo regex de nome casa com $1
+_perfil_por_nome() {
+    local l re
+    while IFS= read -r l; do
+        re=$(echo "$l" | cut -d'|' -f3)
+        if [ -n "$re" ] && printf '%s\n' "$1" | grep -qE "$re"; then echo "$l"; return 0; fi
+    done < <(_perfil_linhas)
+    return 0
+}
+
+# Detecta o perfil das GPUs instaladas. Retorna 0 sempre; PERFIL_ID = <perfil> | generico | misto.
+perfil_detectar() {
+    local pcis nomes n_pci n_nome l_pci="" l_nome="" id_pci_nome=""
+    _perfil_limpar
+    if [ ! -f "$PERFIS_CONF" ]; then
+        PERFIL_AVISO="arquivo de perfis nao encontrado ($PERFIS_CONF)"; return 0
+    fi
+    pcis=$(lspci -nn -d 10de: 2>/dev/null | grep -E "\[(0300|0302)\]" | grep -oE "\[10de:[0-9a-fA-F]{4}\]" | tr -d '[]' | cut -d: -f2 | tr 'A-F' 'a-f' | sort -u || true)
+    nomes=""
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        nomes=$(timeout 30 nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u || true)
+    fi
+    PERFIL_PCI_ENCONTRADO=$(echo "$pcis" | tr '\n' ' ' | sed 's/ $//')
+    PERFIL_NOME_ENCONTRADO=$(echo "$nomes" | paste -sd ';' -)
+    n_pci=$(echo "$pcis" | grep -c . || true)
+    n_nome=$(echo "$nomes" | grep -c . || true)
+    if [ "${n_pci:-0}" -gt 1 ] || [ "${n_nome:-0}" -gt 1 ]; then
+        PERFIL_ID="misto"; PERFIL_DESC="GPUs de modelos diferentes no mesmo servidor"
+        PERFIL_ORIGEM="lspci/nvidia-smi"
+        PERFIL_ALERTA="GPUs de modelos diferentes no mesmo servidor (IDs PCI: ${PERFIL_PCI_ENCONTRADO:-?}; nomes: ${PERFIL_NOME_ENCONTRADO:-?})"
+        return 0
+    fi
+    [ -n "$pcis" ] && l_pci=$(_perfil_por_pci "$pcis")
+    [ -n "$nomes" ] && l_nome=$(_perfil_por_nome "$nomes")
+    if [ -n "$l_nome" ]; then
+        _perfil_set "$l_nome"; PERFIL_ORIGEM="nvidia-smi (nome da GPU)"
+        if [ -n "$l_pci" ] && [ "$l_pci" != "$l_nome" ]; then
+            id_pci_nome=$(echo "$l_pci" | cut -d'|' -f1)
+            PERFIL_AVISO="o ID PCI $pcis corresponde ao perfil $id_pci_nome, mas o nvidia-smi informa '$nomes' (perfil $PERFIL_ID); corrija o ID em perfis_gpu.conf"
+        elif [ -z "$l_pci" ] && [ -n "$pcis" ]; then
+            PERFIL_AVISO="o ID PCI $pcis nao esta cadastrado para o perfil $PERFIL_ID (cadastrado: $PERFIL_PCI_IDS, ${PERFIL_PCI_STATUS}); atualize perfis_gpu.conf com o lspci deste servidor"
+        elif [ "$PERFIL_PCI_STATUS" = "a-confirmar" ]; then
+            PERFIL_AVISO="ID PCI $pcis do perfil $PERFIL_ID confirmado neste servidor (estava 'a confirmar' em perfis_gpu.conf); atualize o status para 'log'"
+        fi
+    elif [ -n "$l_pci" ]; then
+        _perfil_set "$l_pci"; PERFIL_ORIGEM="lspci (ID PCI $pcis)"
+        if [ -n "$nomes" ]; then
+            PERFIL_AVISO="o nome '$nomes' informado pelo nvidia-smi nao casa com o perfil $PERFIL_ID; confirme o perfil e ajuste o nome em perfis_gpu.conf"
+        elif [ "$PERFIL_PCI_STATUS" = "a-confirmar" ]; then
+            PERFIL_AVISO="ID PCI $pcis do perfil $PERFIL_ID ainda 'a confirmar'; o perfil sera confirmado pelo nome apos instalar o driver"
+        fi
+    else
+        PERFIL_ORIGEM="nenhum perfil corresponde"
+        [ -n "$pcis$nomes" ] && PERFIL_AVISO="GPU sem perfil cadastrado (ID PCI: ${PERFIL_PCI_ENCONTRADO:-?}; nome: ${PERFIL_NOME_ENCONTRADO:-?}); usando o comportamento generico"
+    fi
+    return 0
+}
+
+# Grava o perfil detectado em inventario/perfil_gpu.txt (formato VAR=valor, lido com perfil_carregar)
+perfil_salvar() {
+    local f v; f=$(perfil_file)
+    mkdir -p "$(dirname "$f")" 2>/dev/null || true
+    {
+        echo "# Perfil da GPU detectado pelo GPU-Homolog - $(date '+%Y-%m-%d %H:%M:%S')"
+        for v in $_PERFIL_CAMPOS PERFIL_ORIGEM PERFIL_PCI_ENCONTRADO PERFIL_NOME_ENCONTRADO PERFIL_ALERTA PERFIL_AVISO; do
+            printf '%s=%q\n' "$v" "${!v}"
+        done
+    } > "$f" 2>/dev/null || true
+    return 0
+}
+
+# Carrega o perfil gravado pelo Modulo 1; sem o arquivo (modulo rodando sozinho), detecta na hora
+perfil_carregar() {
+    local f; f=$(perfil_file)
+    _perfil_limpar
+    if [ -f "$f" ]; then
+        # shellcheck disable=SC1090
+        . "$f" 2>/dev/null || perfil_detectar
+    else
+        perfil_detectar
+    fi
+    return 0
+}
+
+# Uma linha de resumo do perfil, para logs e relatorio
+perfil_resumo() {
+    if [ "$PERFIL_ID" = "generico" ] || [ "$PERFIL_ID" = "misto" ]; then
+        echo "$PERFIL_ID - $PERFIL_DESC (ID PCI: ${PERFIL_PCI_ENCONTRADO:-?}; nome: ${PERFIL_NOME_ENCONTRADO:-?})"
+    else
+        echo "$PERFIL_ID - $PERFIL_DESC | identificado por: $PERFIL_ORIGEM | CC $PERFIL_CC | CUDA >= $PERFIL_CUDA_MIN | driver >= $PERFIL_DRIVER_MIN | NVSwitch: $PERFIL_NVSWITCH | NVLink: $PERFIL_NVLINK | PCIe Gen$PERFIL_PCIE_GEN"
+    fi
+}

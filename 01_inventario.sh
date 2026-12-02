@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 1: Inventario e Preparacao do Ambiente (v16 - Verificacao de dependencias de cada componente (lib_dependencias.sh), Driver NVIDIA automatico, Fabric Manager (NVSwitch), reparo do sistema de pacotes, DCGM 4, CUDA/NCCL alinhados ao driver, Docker/NVIDIA Container Toolkit, Auditoria PCIe e de GPUs)
+# Modulo 1: Inventario e Preparacao do Ambiente (v17 - Perfil da GPU (perfis_gpu.conf): driver/CUDA minimos, NVSwitch, PCIe, NVLink, MIG e potencia por modelo + Verificacao de dependencias de cada componente (lib_dependencias.sh), Driver NVIDIA automatico, Fabric Manager (NVSwitch), reparo do sistema de pacotes, DCGM 4, CUDA/NCCL alinhados ao driver, Docker/NVIDIA Container Toolkit, Auditoria PCIe e de GPUs)
 # Codigos de saida: 0 = concluido | 1 = falha critica ou servidor em uso | 4 = driver NVIDIA (ou driver + Fabric Manager) instalado, reboot necessario
 # ATENCAO: altera o sistema (pacotes, servicos, kernel e reboot). Use somente em servidor dedicado ao teste.
 
@@ -16,7 +16,7 @@ log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
-log "--- Iniciando Script de Inventario (v16) ---"
+log "--- Iniciando Script de Inventario (v17) ---"
 
 # Biblioteca de verificacao de dependencias (fica no mesmo diretorio dos modulos)
 DEP_LIB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/lib_dependencias.sh"
@@ -189,6 +189,14 @@ if command -v ipmitool &> /dev/null; then
 fi
 
 # ==============================================================================
+# Perfil da GPU (perfis_gpu.conf): antes do driver, pelo ID PCI; confirmado pelo nome apos o driver
+# ==============================================================================
+log "--- Perfil da GPU ---"
+perfil_detectar
+log "Perfil da GPU (deteccao inicial): $(perfil_resumo)"
+[ -n "$PERFIL_AVISO" ] && log "Perfil da GPU (deteccao inicial): $PERFIL_AVISO"
+
+# ==============================================================================
 # Repositorio oficial NVIDIA (CUDA) - usado pelo CUDA Toolkit, NCCL e DCGM
 # ==============================================================================
 log "Etapa: Repositorio NVIDIA CUDA (cuda-keyring) - Iniciado"
@@ -291,6 +299,42 @@ else
 fi
 
 # ==============================================================================
+# Perfil da GPU confirmado pelo nome (nvidia-smi) e driver minimo do perfil
+# ==============================================================================
+DRIVER_UPG_MARKER="/var/lib/gpu-homolog/driver_atualizacao"   # evita repetir a atualizacao do driver em loop
+perfil_detectar
+perfil_salvar
+log "PERFIL DA GPU: $(perfil_resumo)"
+[ -n "$PERFIL_AVISO" ] && log "AVISO DE PERFIL: $PERFIL_AVISO"
+if [ "$PERFIL_ID" = "misto" ]; then
+    log "NAO EXECUTADO: $PERFIL_ALERTA. A homologacao avalia um unico modelo de GPU por servidor."
+    exit 1
+fi
+if [ -n "$PERFIL_DRIVER_MIN" ] && command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+    DRV_NOW=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
+    if dep_version_ge "$DRV_NOW" "$PERFIL_DRIVER_MIN"; then
+        dep_record "Driver NVIDIA" "versao minima do perfil $PERFIL_ID" ">= $PERFIL_DRIVER_MIN" "$DRV_NOW" OK
+        sudo rm -f "$DRIVER_UPG_MARKER"
+    elif [ ! -f "$DRIVER_UPG_MARKER" ]; then
+        # Servidor dedicado ao teste: atualiza o driver pelo repositorio NVIDIA e reinicia
+        log "Etapa: Driver NVIDIA - versao $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN do perfil $PERFIL_ID (CUDA $PERFIL_CUDA_MIN). Atualizando o driver..."
+        sudo mkdir -p "$(dirname "$DRIVER_UPG_MARKER")" && sudo touch "$DRIVER_UPG_MARKER"
+        OPEN_ANTES=$(dpkg-query -W -f='${Version}' nvidia-open 2>/dev/null || true)
+        if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-open &>/tmp/err_driver_upgrade.log; then
+            if [ "$(dpkg-query -W -f='${Version}' nvidia-open 2>/dev/null || true)" != "$OPEN_ANTES" ]; then
+                request_reboot "o driver NVIDIA foi atualizado para atender ao minimo do perfil $PERFIL_ID ($PERFIL_DRIVER_MIN) e so passa a funcionar apos reiniciar o servidor."
+            fi
+            echo "o repositorio nao tem versao mais nova do nvidia-open (instalada: ${OPEN_ANTES:-driver de outra fonte})" >> /tmp/err_driver_upgrade.log
+        fi
+        log "ALERTA CRITICO DE SOFTWARE: driver NVIDIA $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN exigido pelo perfil $PERFIL_ID e a atualizacao falhou: $(pkg_err /tmp/err_driver_upgrade.log; tail -n1 /tmp/err_driver_upgrade.log)"
+        dep_record "Driver NVIDIA" "versao minima do perfil $PERFIL_ID" ">= $PERFIL_DRIVER_MIN" "$DRV_NOW (atualizacao falhou)" FALTANDO
+    else
+        log "ALERTA CRITICO DE SOFTWARE: driver NVIDIA $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN exigido pelo perfil $PERFIL_ID; a atualizacao automatica ja foi tentada. Instale um driver >= $PERFIL_DRIVER_MIN."
+        dep_record "Driver NVIDIA" "versao minima do perfil $PERFIL_ID" ">= $PERFIL_DRIVER_MIN" "$DRV_NOW (atualizacao ja tentada)" FALTANDO
+    fi
+fi
+
+# ==============================================================================
 # Fabric Manager: obrigatorio em servidores com NVSwitch (HGX/DGX SXM: H100/H200/B300 SXM).
 # Sem ele o CUDA nao inicializa ("system not yet initialized", erro 802).
 # A versao do Fabric Manager deve ser a mesma do driver; no Blackwell ele usa tambem o NVLSM.
@@ -325,6 +369,12 @@ repo_has() { apt-cache show "$1" &>/dev/null; }
 if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null \
     && fabric_states | grep -qv "^N/A|"; then
     IS_NVSWITCH=true
+fi
+# O hardware detectado prevalece sobre o perfil; a divergencia e registrada
+if [ "$PERFIL_NVSWITCH" = "sim" ] && [ "$IS_NVSWITCH" = false ] && command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+    log "ALERTA NVLINK: o perfil $PERFIL_ID exige NVSwitch, mas o driver nao informa estado de Fabric nas GPUs (NVSwitch nao detectado). NVLink e Fabric Manager nao podem ser avaliados."
+elif [ "$PERFIL_NVSWITCH" = "nao" ] && [ "$IS_NVSWITCH" = true ]; then
+    log "AVISO DE PERFIL: o driver informa NVSwitch (estado de Fabric), mas o perfil $PERFIL_ID nao preve NVSwitch; seguindo o hardware detectado."
 fi
 
 if [ "$IS_NVSWITCH" = true ]; then
@@ -476,6 +526,10 @@ fi
 # CUDA Toolkit (versao alinhada ao driver; minimo 12.8 para Blackwell) + NCCL
 # ==============================================================================
 MIN_CUDA_VERSION="12.8"
+# O perfil pode exigir mais (ex.: B300 = sm_103, que exige CUDA 12.9)
+if [ -n "$PERFIL_CUDA_MIN" ] && dep_version_ge "$PERFIL_CUDA_MIN" "$MIN_CUDA_VERSION"; then
+    MIN_CUDA_VERSION="$PERFIL_CUDA_MIN"
+fi
 
 # Retorna sucesso se a versao $1 for maior ou igual a $2
 version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
@@ -516,7 +570,7 @@ log "Etapa: Instalacao do CUDA Toolkit - Iniciado (driver suporta ate CUDA ${DRI
 if [ -z "$DRIVER_CUDA" ]; then
     log "Etapa: Instalacao do CUDA Toolkit - Erro: nao foi possivel ler a versao de CUDA suportada pelo driver."
 elif ! version_ge "$DRIVER_CUDA" "$MIN_CUDA_VERSION"; then
-    log "ALERTA CRITICO DE SOFTWARE: o driver suporta apenas CUDA $DRIVER_CUDA (minimo $MIN_CUDA_VERSION para Blackwell). Atualize o driver NVIDIA."
+    log "ALERTA CRITICO DE SOFTWARE: o driver suporta apenas CUDA $DRIVER_CUDA (minimo $MIN_CUDA_VERSION para este servidor, perfil $PERFIL_ID). Atualize o driver NVIDIA."
 else
     # Maior cuda-toolkit-X-Y do repositorio que nao ultrapasse a versao suportada pelo driver
     CUDA_VER=$(apt-cache pkgnames cuda-toolkit- 2>/dev/null | grep -E "^cuda-toolkit-[0-9]+-[0-9]+$" \
@@ -881,6 +935,7 @@ fi
 EXPECTED_PCIE_GEN=5
 EXPECTED_PCIE_WIDTH=16
 PCIE_FAIL=0
+PCIE_PERFIL_DIV=""
 
 PCIE_FIELDS="index,pci.bus_id,pcie.link.gen.max,pcie.link.width.current,pcie.link.gen.gpumax"
 nvidia-smi --query-gpu=pcie.link.gen.gpumax --format=csv,noheader &> /dev/null || PCIE_FIELDS="index,pci.bus_id,pcie.link.gen.max,pcie.link.width.current"
@@ -888,7 +943,12 @@ nvidia-smi --query-gpu=pcie.link.gen.gpumax --format=csv,noheader &> /dev/null |
 log "--- Validacao do Link PCIe (esperado: geracao maxima suportada pela GPU, x$EXPECTED_PCIE_WIDTH) ---"
 while IFS=', ' read -r idx bus gen_max width_cur gpu_gen_max; do
     exp_gen="$EXPECTED_PCIE_GEN"
-    [[ "$gpu_gen_max" =~ ^[0-9]+$ ]] && exp_gen="$gpu_gen_max"
+    [[ "$PERFIL_PCIE_GEN" =~ ^[0-9]+$ ]] && exp_gen="$PERFIL_PCIE_GEN"
+    if [[ "$gpu_gen_max" =~ ^[0-9]+$ ]]; then
+        # A geracao maxima informada pela propria GPU prevalece; divergencia do perfil vira aviso
+        [[ "$PERFIL_PCIE_GEN" =~ ^[0-9]+$ ]] && [ "$gpu_gen_max" != "$PERFIL_PCIE_GEN" ] && PCIE_PERFIL_DIV="$PCIE_PERFIL_DIV GPU $idx (Gen$gpu_gen_max)"
+        exp_gen="$gpu_gen_max"
+    fi
     if ! [[ "$gen_max" =~ ^[0-9]+$ && "$width_cur" =~ ^[0-9]+$ ]]; then
         log "GPU $idx ($bus): ERRO - nao foi possivel ler o link PCIe (gen_max=$gen_max, width=$width_cur)"
         PCIE_FAIL=$((PCIE_FAIL + 1))
@@ -899,6 +959,66 @@ while IFS=', ' read -r idx bus gen_max width_cur gpu_gen_max; do
         log "GPU $idx ($bus): OK - Gen$gen_max x$width_cur (maximo da GPU: Gen$exp_gen)"
     fi
 done < <(nvidia-smi --query-gpu="$PCIE_FIELDS" --format=csv,noheader,nounits 2>/dev/null)
+
+[ -n "$PCIE_PERFIL_DIV" ] && log "AVISO DE PERFIL: GPU(s) informam geracao PCIe maxima diferente da prevista no perfil $PERFIL_ID (Gen$PERFIL_PCIE_GEN):$PCIE_PERFIL_DIV."
+
+# ==============================================================================
+# Requisitos do perfil: NVLink, MIG e limite de potencia
+# ==============================================================================
+if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+    # NVLink: links ativos por GPU (nvidia-smi nvlink -s)
+    if [ "$PERFIL_NVLINK" = "nvswitch" ] || [ "$PERFIL_NVLINK" = "ponte-opcional" ] || [ "$IS_NVSWITCH" = true ]; then
+        log "--- Verificacao do NVLink (perfil: ${PERFIL_NVLINK:-nao informado}) ---"
+        timeout 60 nvidia-smi nvlink -s > "$BASE_DIR/inventario/nvlink.txt" 2>&1
+        # "GPU ativos inativos" por GPU
+        NVL_TABLE=$(awk '/^GPU [0-9]+:/ { g = $2; sub(/:$/, "", g); a[g] += 0; i[g] += 0; next }
+            g != "" && /Link [0-9]+:/ { if ($0 ~ /[Ii]nactive|N\/A/) i[g]++; else if ($0 ~ /GB\/s/) a[g]++ }
+            END { for (k in a) print k, a[k], i[k] }' "$BASE_DIR/inventario/nvlink.txt" | sort -n)
+        NVL_MIN=$(echo "$NVL_TABLE" | awk 'NF { if (m == "" || $2 < m) m = $2 } END { print m + 0 }')
+        NVL_MAX=$(echo "$NVL_TABLE" | awk 'NF { if ($2 > m) m = $2 } END { print m + 0 }')
+        NVL_DESC=$(echo "$NVL_TABLE" | awk 'NF { printf "%sGPU %s: %s ativo(s)%s", (n++ ? "; " : ""), $1, $2, ($3 > 0 ? ", " $3 " inativo(s)" : "") }')
+        if [ "$PERFIL_NVLINK" = "nvswitch" ] || [ "$IS_NVSWITCH" = true ]; then
+            if [ -z "$NVL_TABLE" ]; then
+                log "ALERTA NVLINK: nao foi possivel ler os links NVLink (nvidia-smi nvlink -s); ver inventario/nvlink.txt."
+            elif [ "$NVL_MIN" -eq 0 ] || [ "$NVL_MIN" -ne "$NVL_MAX" ]; then
+                log "ALERTA NVLINK: links NVLink ativos diferentes entre as GPUs ou GPU sem NVLink ($NVL_DESC)."
+            else
+                log "NVLink: OK - $NVL_MAX link(s) ativo(s) em cada GPU."
+            fi
+        elif [ "$NVL_MAX" -eq 0 ]; then
+            log "NVLink: nenhuma ponte NVLink instalada (opcional neste modelo)."
+        elif [ "$NVL_MIN" -eq 0 ] || [ "$NVL_MIN" -ne "$NVL_MAX" ]; then
+            log "AVISO DE PERFIL: pontes NVLink em apenas parte das GPUs ou com links inativos ($NVL_DESC)."
+        else
+            log "NVLink: pontes instaladas - $NVL_MAX link(s) ativo(s) em cada GPU."
+        fi
+    fi
+
+    # MIG: precisa estar desligado (o MIG divide a GPU e limita DCGM, NCCL e vLLM)
+    MIG_ON=$(nvidia-smi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
+    if [ -n "$MIG_ON" ]; then
+        log "Etapa: MIG - habilitado nas GPUs $MIG_ON; desativando..."
+        sudo nvidia-smi -mig 0 &>/tmp/err_mig.log || true
+        MIG_ON=$(nvidia-smi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
+        if [ -n "$MIG_ON" ]; then
+            log "ALERTA CRITICO DE SOFTWARE: MIG continua habilitado nas GPUs $MIG_ON (a desativacao pode exigir reset da GPU ou reboot: $(tr '\n' ' ' < /tmp/err_mig.log | head -c 200))."
+            dep_record "Perfil da GPU" "MIG desligado" "Disabled" "Enabled nas GPUs $MIG_ON" FALTANDO
+        else
+            dep_record "Perfil da GPU" "MIG desligado" "Disabled" "desativado agora" CORRIGIDO
+        fi
+    else
+        dep_record "Perfil da GPU" "MIG desligado" "Disabled" "desligado ou nao suportado" OK
+    fi
+
+    # Potencia: limite atual abaixo do padrao da GPU = power capping (reduz desempenho)
+    PWR_CAP=$(nvidia-smi --query-gpu=index,power.limit,power.default_limit --format=csv,noheader,nounits 2>/dev/null \
+        | awk -F', *' '$2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ && $2 + 1 < $3 { printf "%sGPU %s: %.0f W (padrao %.0f W)", (n++ ? "; " : ""), $1, $2, $3 }')
+    PWR_DEF=$(nvidia-smi --query-gpu=power.default_limit --format=csv,noheader,nounits 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')
+    log "Potencia: limite padrao ${PWR_DEF:-?} W por GPU (nominal do perfil: ${PERFIL_POTENCIA_W:-?} W)."
+    [ -n "$PWR_CAP" ] && log "AVISO DE PLATAFORMA: limite de potencia abaixo do padrao da GPU (power capping): $PWR_CAP."
+    MEM_TOT=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')
+    log "Memoria por GPU: ${MEM_TOT:-?} (nominal do perfil: ${PERFIL_MEM_GB:-?} GB; a memoria utilizavel e menor que a nominal)."
+fi
 
 # ==============================================================================
 # Verificacao do IOMMU: em servidores bare-metal, o IOMMU em modo de traducao pode

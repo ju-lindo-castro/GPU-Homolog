@@ -1,9 +1,12 @@
 #!/bin/bash
-# Modulo 3: Teste de Comunicacao NCCL (AllReduce) - Versao Universal (v14 - verificacao de dependencias (lib_dependencias.sh) e modo --dependencias + criterio de aprovacao + CUDA/NCCL do Modulo 1 + rodadas com e sem P2P + arquitetura detectada)
+# Modulo 3: Teste de Comunicacao NCCL (AllReduce) - Versao Universal (v15 - rodada com NVLink oficial em servidores com NVSwitch (falha = INCONCLUSIVO) + verificacao de dependencias (lib_dependencias.sh) e modo --dependencias + criterio de aprovacao + CUDA/NCCL do Modulo 1 + rodadas com e sem P2P + arquitetura detectada)
 
 # Uso: ./03_nccl_test.sh                  executa o teste
 #      ./03_nccl_test.sh --dependencias    apenas verifica (e corrige, se possivel) as dependencias; codigo 0 = prontas
 # Codigos de saida: 0 = aprovado | 1 = erro de execucao ou dependencia faltando | 3 = reprovado
+# Em servidores com NVSwitch (perfil com NVLink "nvswitch"), a rodada com P2P passa pelo NVLink e e a rodada
+# oficial do NVLink: se falhar, o resumo traz a linha "NVLINK FALHOU: <motivo>" e o orquestrador marca a etapa
+# como INCONCLUSIVO (nao reprova). A rodada sem P2P continua sendo o criterio de aprovacao.
 
 set -eo pipefail
 
@@ -34,7 +37,7 @@ log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
-log "--- Iniciando Script de Teste NCCL (Modo Universal v14) ---"
+log "--- Iniciando Script de Teste NCCL (Modo Universal v15) ---"
 
 # ==============================================================================
 # Dependencias: CUDA Toolkit e NCCL (instalados pelo Modulo 1, versoes alinhadas ao driver),
@@ -138,6 +141,18 @@ MIN_BUSBW_GBPS=0
 # Tempo maximo da rodada de diagnostico com P2P habilitado (pode travar em plataformas com ACS/IOMMU)
 P2P_TIMEOUT=600
 
+# Perfil da GPU: com NVSwitch, a rodada com P2P usa o NVLink e passa a ser oficial para o NVLink
+perfil_carregar || true
+NVLINK_OFICIAL=false
+if [ "${PERFIL_NVLINK:-}" = "nvswitch" ]; then
+    NVLINK_OFICIAL=true
+elif [ "${PERFIL_ID:-generico}" = "generico" ] && timeout 60 nvidia-smi -q 2>/dev/null | grep -A 2 "^    Fabric" | grep -qE "State *: *Completed"; then
+    NVLINK_OFICIAL=true   # sem perfil, mas o driver informa NVSwitch (fabric concluido)
+fi
+NVLINK_FALHA=""
+TRANSPORTE=""
+log "Perfil da GPU: ${PERFIL_ID:-generico} | NVLink: ${PERFIL_NVLINK:-nao informado} | rodada com NVLink oficial: $NVLINK_OFICIAL"
+
 NCCL_OUT_P2P="$BASE_DIR/benchmark/nccl_allreduce_p2p.txt"
 NCCL_OUT="$BASE_DIR/benchmark/nccl_allreduce_nop2p.txt"
 NCCL_SUMMARY="$BASE_DIR/benchmark/nccl_resumo.txt"
@@ -163,31 +178,52 @@ analyze_nccl() {
 }
 
 # ==============================================================================
-# Rodada 1/2: P2P habilitado (diagnostico - travamento/indisponibilidade apenas registrados)
+# Rodada 1/2: P2P habilitado
+#  - servidor com NVSwitch: oficial para o NVLink (falha = INCONCLUSIVO, com a linha "NVLINK FALHOU")
+#  - demais: diagnostico (travamento/indisponibilidade apenas registrados)
 # ==============================================================================
-log "Rodada 1/2: all_reduce_perf com P2P habilitado (diagnostico, timeout ${P2P_TIMEOUT}s)..."
 P2P_RC=0
-env -u NCCL_P2P_DISABLE timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8 2>&1 | tee "$NCCL_OUT_P2P" || P2P_RC=$?
+if [ "$NVLINK_OFICIAL" = true ]; then
+    log "Rodada 1/2: all_reduce_perf com P2P/NVLink habilitado (oficial para o NVLink neste servidor; falha = INCONCLUSIVO; timeout ${P2P_TIMEOUT}s)..."
+    # NCCL_DEBUG=INFO registra o transporte usado (P2P/NVLS = NVLink); as linhas INFO ficam so no arquivo
+    env -u NCCL_P2P_DISABLE NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,GRAPH timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8 > "$NCCL_OUT_P2P" 2>&1 || P2P_RC=$?
+    grep -v " NCCL INFO " "$NCCL_OUT_P2P" || true
+    TRANSPORTE=$( { grep -oE "via (P2P/[A-Za-z]+|NVLS|SHM|NET/[A-Za-z0-9_]+)" "$NCCL_OUT_P2P" || true; } | sed 's/^via //' | sort | uniq -c | awk '{ printf "%s%s (%s)", (n++ ? ", " : ""), $2, $1 }')
+else
+    log "Rodada 1/2: all_reduce_perf com P2P habilitado (diagnostico, timeout ${P2P_TIMEOUT}s)..."
+    env -u NCCL_P2P_DISABLE timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8 2>&1 | tee "$NCCL_OUT_P2P" || P2P_RC=$?
+fi
 
 P2P_BUSBW="N/A"
+P2P_ERR=$( { grep -v " NCCL INFO " "$NCCL_OUT_P2P" || true; } | { grep -m1 -iE "error|failed|abort" || true; } | head -c 200)
 if [ "$P2P_RC" -eq 124 ] || [ "$P2P_RC" -eq 137 ]; then
     P2P_STATUS="INDISPONIVEL (travou e foi encerrado apos ${P2P_TIMEOUT}s)"
+    NVLINK_FALHA="a rodada com NVLink travou e foi encerrada apos ${P2P_TIMEOUT}s"
 elif [ "$P2P_RC" -ne 0 ]; then
     P2P_STATUS="INDISPONIVEL (falhou com codigo $P2P_RC)"
+    NVLINK_FALHA="a rodada com NVLink falhou (codigo $P2P_RC)${P2P_ERR:+: $P2P_ERR}"
 else
     analyze_nccl "$NCCL_OUT_P2P"
     P2P_BUSBW="$A_PEAK"
     case "$A_INTEG" in
         CORROMPIDA)
             P2P_STATUS="CONCLUIDO COM CORRUPCAO DE DADOS"
-            MOTIVOS+=("Corrupcao de dados entre GPUs na rodada com P2P: ${A_OOB:-sem linha de verificacao}; $A_WRONG tamanho(s) de mensagem com #wrong > 0.") ;;
+            if [ "$NVLINK_OFICIAL" = true ]; then
+                NVLINK_FALHA="corrupcao de dados na rodada com NVLink: ${A_OOB:-sem linha de verificacao}; $A_WRONG tamanho(s) de mensagem com #wrong > 0"
+            else
+                MOTIVOS+=("Corrupcao de dados entre GPUs na rodada com P2P: ${A_OOB:-sem linha de verificacao}; $A_WRONG tamanho(s) de mensagem com #wrong > 0.")
+            fi ;;
         "NAO VERIFICADA")
-            P2P_STATUS="INCOMPLETO (saida sem linha de verificacao)" ;;
+            P2P_STATUS="INCOMPLETO (saida sem linha de verificacao)"
+            NVLINK_FALHA="a rodada com NVLink terminou sem a linha de verificacao dos dados (teste incompleto)" ;;
         *)
             P2P_STATUS="OK (0 valores incorretos)" ;;
     esac
 fi
-log "Rodada 1/2 (P2P habilitado): $P2P_STATUS | busbw da maior mensagem: $P2P_BUSBW GB/s"
+# Fora dos servidores com NVSwitch, a rodada com P2P e so diagnostico: nao gera falha de NVLink
+[ "$NVLINK_OFICIAL" = true ] || NVLINK_FALHA=""
+if [ -n "$NVLINK_FALHA" ]; then P2P_STATUS="FALHOU NO USO DO NVLINK - $P2P_STATUS"; fi
+log "Rodada 1/2 (P2P habilitado): $P2P_STATUS | busbw da maior mensagem: $P2P_BUSBW GB/s${TRANSPORTE:+ | transporte NCCL: $TRANSPORTE}"
 
 # ==============================================================================
 # Rodada 2/2: P2P desabilitado (criterio oficial de aprovacao)
@@ -228,7 +264,13 @@ if [ "${#MOTIVOS[@]}" -eq 0 ]; then RESULT="APROVADO"; else RESULT="REPROVADO"; 
     echo "RESUMO DO TESTE NCCL (all_reduce_perf)"
     echo "Host: $(hostname) | Data: $(date)"
     echo "GPUs: 8 | nccl-tests: commit $NCCL_TESTS_COMMIT (referencia: ${NCCL_TESTS_REF:-ramo principal})"
-    echo "Rodada 1 - P2P habilitado (diagnostico, nao reprova se indisponivel):"
+    if [ "$NVLINK_OFICIAL" = true ]; then
+        echo "Rodada 1 - P2P/NVLink habilitado (oficial para o NVLink; falha = INCONCLUSIVO, nao reprova):"
+        echo "  Perfil da GPU: ${PERFIL_ID:-generico}"
+        echo "  Transporte NCCL detectado: ${TRANSPORTE:-nao identificado no log}"
+    else
+        echo "Rodada 1 - P2P habilitado (diagnostico, nao reprova se indisponivel):"
+    fi
     echo "  Status: $P2P_STATUS"
     echo "  Banda (busbw) da maior mensagem: $P2P_BUSBW GB/s"
     echo "Rodada 2 - P2P desabilitado (criterio oficial):"
@@ -237,6 +279,7 @@ if [ "${#MOTIVOS[@]}" -eq 0 ]; then RESULT="APROVADO"; else RESULT="REPROVADO"; 
     echo "  Integridade dos dados: $INTEGRIDADE"
     echo "RESULTADO: $RESULT"
     for m in "${MOTIVOS[@]}"; do echo "  - $m"; done
+    if [ -n "$NVLINK_FALHA" ]; then echo "NVLINK FALHOU: $NVLINK_FALHA"; fi
     echo "=================================================="
 } > "$NCCL_SUMMARY"
 

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 0: Orquestrador da Homologacao (v9 - etapas decididas pela verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta e configuracao separadas de hardware (INCONCLUSIVO) + eventos do BMC + execucao direto do GitHub + instalacao do driver com reboot + PCIe pelo maximo da GPU + diagnostico de P2P/IOMMU + GPU em falha e consequencias + DCGM em triagem/estresse + linha do tempo)
+# Modulo 0: Orquestrador da Homologacao (v10 - perfil da GPU no relatorio, falha de NVLink como INCONCLUSIVO, registro de baseline + etapas decididas pela verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta e configuracao separadas de hardware (INCONCLUSIVO) + eventos do BMC + execucao direto do GitHub + instalacao do driver com reboot + PCIe pelo maximo da GPU + diagnostico de P2P/IOMMU + GPU em falha e consequencias + DCGM em triagem/estresse + linha do tempo)
 # Executa os modulos no fluxo recomendado: inventario, telemetria, DCGM triagem (niveis 1-2), NCCL,
 # vLLM e DCGM estresse (niveis 3-4). Uma falha de teste nao interrompe a bateria; so quando uma GPU
 # entra em falha (travada ou fora do barramento) as etapas seguintes deixam de ser executadas.
@@ -34,7 +34,7 @@ CRITICAL_XIDS="48 61 62 63 64 74 79 92 94 95 119 120 154"
 # Repositorio de onde os modulos sao baixados quando nao estao no mesmo diretorio
 REPO_RAW="${GPU_HOMOLOG_RAW:-https://raw.githubusercontent.com/ju-lindo-castro/GPU-Homolog}"
 REPO_REF="main"
-MODULES="lib_dependencias.sh 01_inventario.sh 02_dcgm_diag_completo.sh 03_nccl_test.sh 04_telemetria.sh 05_vllm_benchmark.sh"
+MODULES="lib_dependencias.sh perfis_gpu.conf 01_inventario.sh 02_dcgm_diag_completo.sh 03_nccl_test.sh 04_telemetria.sh 05_vllm_benchmark.sh"
 
 usage() { echo "Uso: 00_homologacao.sh -t <HF_TOKEN> [-b <branch/tag>]"; exit 1; }
 
@@ -238,7 +238,9 @@ RC=$?
 INV_LOG="$BASE_DIR/01_inventario_log_de_execucao.txt"
 # Alertas de software/container sao configuracao do ambiente (pendencias); os demais sao de hardware
 INV_ALERTS=$(grep "ALERTA CRITICO" "$INV_LOG" 2>/dev/null | grep -vE "ALERTA CRITICO DE (SOFTWARE|CONTAINER)" | sed -E 's/^\[[^]]*\] //')
-while IFS= read -r a; do [ -n "$a" ] && PENDENCIAS+=("Inventario: $a"); done < <(grep -E "ALERTA CRITICO DE (SOFTWARE|CONTAINER)" "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] //')
+while IFS= read -r a; do [ -n "$a" ] && PENDENCIAS+=("Inventario: $a"); done < <(grep -E "ALERTA CRITICO DE (SOFTWARE|CONTAINER)|ALERTA NVLINK" "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] //')
+# Perfil da GPU detectado pelo Modulo 1 (inventario/perfil_gpu.txt)
+perfil_carregar
 if [ "$RC" -ne 0 ]; then
     ST_STATUS[1]="FALHOU"; MOTIVOS+=("Inventario: o modulo terminou com codigo $RC (ver log).")
 elif [ -n "$INV_ALERTS" ]; then
@@ -248,7 +250,7 @@ else
     ST_STATUS[1]="APROVADO"
 fi
 # Com o sistema de pacotes quebrado, os erros de cada instalacao repetem a mesma causa: fica so o aviso principal
-while IFS= read -r e; do [ -n "$e" ] && AVISOS+=("Inventario: $e"); done < <(grep -E " - Erro:| - Aviso:|AVISO DE PLATAFORMA|AVISO DE SOFTWARE" "$INV_LOG" 2>/dev/null | grep -v "sistema de pacotes quebrado (ver AVISO" | sed -E 's/^\[[^]]*\] //')
+while IFS= read -r e; do [ -n "$e" ] && AVISOS+=("Inventario: $e"); done < <(grep -E " - Erro:| - Aviso:|AVISO DE PLATAFORMA|AVISO DE SOFTWARE|AVISO DE PERFIL" "$INV_LOG" 2>/dev/null | grep -v "sistema de pacotes quebrado (ver AVISO" | sed -E 's/^\[[^]]*\] //')
 
 # Relatorio curto para execucoes interrompidas antes dos testes (driver pendente ou ausente)
 short_report() {
@@ -261,6 +263,7 @@ short_report() {
         echo "Servidor:  $(dmidecode -s system-manufacturer 2>/dev/null | head -n1) $(dmidecode -s system-product-name 2>/dev/null | head -n1) | Serial: $(dmidecode -s system-serial-number 2>/dev/null | head -n1)"
         echo "Data:      $(date '+%Y-%m-%d %H:%M:%S')"
         echo "GPUs NVIDIA no barramento PCIe (lspci): $(lspci -d 10de: -nn 2>/dev/null | grep -cE "\[(0300|0302)\]")"
+        echo "Perfil:    $(perfil_resumo)"
         echo ""
         echo ">>> RESULTADO: $status <<<"
         echo "  - $motivo"
@@ -397,6 +400,12 @@ else
                ST_STATUS[4]="FALHOU"; NCCL_ERR="NCCL: erro de execucao (codigo $RC); teste incompleto."
            fi ;;
     esac
+    # Servidor com NVSwitch: falha na rodada com NVLink nao reprova, deixa a etapa INCONCLUSIVO
+    NVL_FAIL=$(grep -m1 "^NVLINK FALHOU:" "${NCCL_SUM:-/dev/null}" 2>/dev/null | sed 's/^NVLINK FALHOU: //')
+    if [ -n "$NVL_FAIL" ]; then
+        PENDENCIAS+=("Teste NCCL: falhou no uso do NVLink (perfil $PERFIL_ID): $NVL_FAIL. Verificar Fabric Manager, NVSwitch e links NVLink (inventario/nvlink.txt).")
+        [ "${ST_STATUS[4]}" = "APROVADO" ] && ST_STATUS[4]="INCONCLUSIVO"
+    fi
     # Se uma GPU travou durante o NCCL, a falha primaria e esta etapa (e nao um erro de execucao)
     if post_stage_health 4 "NCCL"; then
         [ -n "${NCCL_CFG:-}" ] && PENDENCIAS+=("Teste NCCL (AllReduce, com e sem P2P): dependencia faltando: $NCCL_CFG${PKG_CAUSE}.")
@@ -710,6 +719,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
     echo "Host:      $HOST"
     echo "Servidor:  ${SYS_VENDOR:-?} ${SYS_MODEL:-?} | Serial: ${SYS_SERIAL:-?} | BIOS: ${BIOS_VER:-?}"
     echo "GPUs:      ${GPU_MODELS:-?}"
+    echo "Perfil:    $(perfil_resumo)"
     echo "Inicio:    $(date -d "@$START_EPOCH" '+%Y-%m-%d %H:%M:%S')"
     echo "Fim:       $(date -d "@$END_EPOCH" '+%Y-%m-%d %H:%M:%S') (duracao total: $(fmt_dur $((END_EPOCH - START_EPOCH))))"
     echo ""
@@ -719,7 +729,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
         for m in "${MOTIVOS[@]}"; do echo "  - $m"; done
     fi
     if [ "${#PENDENCIAS[@]}" -gt 0 ]; then
-        echo "Nao executado por configuracao do ambiente (o hardware nao foi avaliado nestes itens; corrija e repita):"
+        echo "Pendencias que deixam o resultado INCONCLUSIVO (configuracao do ambiente ou falha no uso do NVLink; o hardware nao foi avaliado nestes itens; corrija e repita):"
         for c in "${PENDENCIAS[@]}"; do echo "  - $c"; done
     fi
     if [ "${#CONSEQ[@]}" -gt 0 ]; then
@@ -766,7 +776,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
     echo "------------------------------------------------------------------"
     echo "HARDWARE (Modulo 1)"
     echo "------------------------------------------------------------------"
-    grep -E "GPUs esperadas:|GPU [0-9]+ \(.*\): (OK|FALHA|ERRO)|Validacao de GPUs dentro do container|IOMMU: |AVISO DE PLATAFORMA|STATUS DO HARDWARE|ALERTA CRITICO" "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] /  /'
+    grep -E "PERFIL DA GPU|AVISO DE PERFIL|GPUs esperadas:|GPU [0-9]+ \(.*\): (OK|FALHA|ERRO)|Validacao de GPUs dentro do container|NVLink: |ALERTA NVLINK|Potencia: |Memoria por GPU: |IOMMU: |AVISO DE PLATAFORMA|STATUS DO HARDWARE|ALERTA CRITICO" "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] /  /'
     echo ""
     for dsec in 3 6; do
         [ -n "${ST_DESC[$dsec]:-}" ] || continue
@@ -842,6 +852,20 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
 } > "$REPORT"
 
 cat "$REPORT" | tee -a "$ORCH_LOG"
+
+# ==============================================================================
+# Registro para baseline: uma linha por homologacao, com o perfil e as metricas so registradas.
+# Os servidores sao reinstalados apos o teste: junte estes arquivos (vao no pacote) para montar a referencia.
+# ==============================================================================
+BASELINE="$REPORT_DIR/baseline_${PERFIL_ID}_${HOST}_${TS}.csv"
+NCCL_NOP2P=$(awk '/^Rodada 2/ {f = 1} f && /Banda \(busbw\) da maior mensagem/ {sub(/.*mensagem: /, ""); print $1; exit}' "${NCCL_SUM:-/dev/null}" 2>/dev/null)
+NCCL_P2PBW=$(awk '/^Rodada 1/ {f = 1} f && /Banda \(busbw\) da maior mensagem/ {sub(/.*mensagem: /, ""); print $1; exit}' "${NCCL_SUM:-/dev/null}" 2>/dev/null)
+VLLM_TOKS=$(echo "$VLLM_TPUT" | grep -oE "[0-9.]+ total tokens/s" | awk '{print $1}')
+{
+    echo "data,host,serial,perfil,gpus,driver,cuda,nccl,resultado,nccl_busbw_sem_p2p_gbps,nccl_busbw_p2p_nvlink_gbps,vllm_tokens_s,vllm_imagem"
+    echo "$(date -d "@$END_EPOCH" '+%Y-%m-%d %H:%M:%S'),$HOST,${SYS_SERIAL:-?},$PERFIL_ID,\"${GPU_MODELS:-?}\",${DRIVER_VER:-?},${CUDA_VER:-?},${NCCL_VER:-?},$VERDICT,${NCCL_NOP2P:-},${NCCL_P2PBW:-},${VLLM_TOKS:-},${VLLM_IMG%% |*}"
+} > "$BASELINE"
+log "Registro para baseline: $BASELINE"
 
 # ==============================================================================
 # Pacote com todos os arquivos desta execucao (sem dataset e sem codigo do nccl-tests)

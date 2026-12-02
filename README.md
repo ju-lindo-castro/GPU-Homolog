@@ -85,9 +85,10 @@ curl -fsSL https://raw.githubusercontent.com/ju-lindo-castro/GPU-Homolog/main/00
 | `03_nccl_test.sh` | 3 · NCCL | Banda e integridade da comunicação entre GPUs, com e sem P2P |
 | `04_telemetria.sh` | 4 · Telemetria | Coleta em background de temperatura, energia, clocks, PCIe, ECC e log do kernel |
 | `05_vllm_benchmark.sh` | 5 · vLLM | Benchmark de inferência com Llama 3.3 70B (TP=8) |
-| `lib_dependencias.sh` | Biblioteca | Verificação de dependências usada por todos os módulos (não é executada diretamente) |
+| `lib_dependencias.sh` | Biblioteca | Verificação de dependências e detecção do perfil da GPU, usada por todos os módulos (não é executada diretamente) |
+| `perfis_gpu.conf` | Perfis | Requisitos de cada modelo de GPU (veja [Perfis de GPU](#perfis-de-gpu)) |
 
-Os scripts devem ficar no mesmo diretório: todos os módulos carregam a `lib_dependencias.sh` e não executam sem ela. Se o orquestrador for executado sozinho, ele baixa os módulos 01 a 05 e a biblioteca do GitHub automaticamente.
+Os arquivos devem ficar no mesmo diretório: todos os módulos carregam a `lib_dependencias.sh` (que lê o `perfis_gpu.conf`) e não executam sem ela. Se o orquestrador for executado sozinho, ele baixa os módulos 01 a 05, a biblioteca e os perfis do GitHub automaticamente.
 
 ---
 
@@ -120,6 +121,7 @@ Arquivos gerados em `~/homologacao/relatorios/`:
 | `relatorio_<host>_<data>.txt` | Resultado (APROVADO, REPROVADO, INCONCLUSIVO, PENDENTE - REBOOT NECESSÁRIO ou NÃO EXECUTADO) e motivos, status e duração de cada etapa, linha do tempo dos eventos, eventos do BMC, resumo de cada teste, tabela térmica por GPU, versões de software, fabricante, modelo, serial e BIOS do servidor |
 | `homologacao_<host>_<data>.tar.gz` | Todos os arquivos gerados na execução (sem o dataset e sem o código do nccl-tests) |
 | `00_orquestrador_<host>_<data>.log` | Saída completa de todos os módulos |
+| `baseline_<perfil>_<host>_<data>.csv` | Uma linha com perfil, versões, resultado, banda do NCCL (sem P2P e com P2P/NVLink) e throughput do vLLM, para montar a referência de desempenho de cada modelo |
 
 Se o Módulo 1 instalar o driver, o orquestrador grava um relatório **PENDENTE - REBOOT NECESSÁRIO**, avisa e reinicia o servidor. Se o driver estiver ausente e a instalação falhar, ou se o driver não responder, o resultado é **NÃO EXECUTADO** com a causa real: os demais testes não rodam, para não gerar reprovações enganosas.
 
@@ -128,6 +130,8 @@ O orquestrador também encerra como **NÃO EXECUTADO** quando o servidor está e
 Logo no início, ele confirma se o token do Hugging Face tem acesso ao modelo do vLLM. Etapas que não podem rodar por configuração do ambiente (token sem acesso, CUDA/NCCL ou Docker não instalados, plataforma não pronta no DCGM) ficam como **NÃO EXECUTADO** com a causa e não reprovam o hardware. Se nada reprovar, mas alguma etapa tiver ficado sem rodar por esse motivo, o resultado é **INCONCLUSIVO** (código `1`): corrija a configuração e repita.
 
 Antes do NCCL e do vLLM, o orquestrador executa o módulo correspondente com `--dependencias` (verifica e corrige o que puder) e consulta o registro `inventario/dependencias.txt`. Uma dependência faltando deixa a etapa como **NÃO EXECUTADO** com a causa, e o resultado como INCONCLUSIVO; uma falha de dependência durante a etapa (por exemplo, na compilação do `nccl-tests`) também. O relatório tem uma seção **DEPENDÊNCIAS** com a contagem por status e os itens corrigidos, com aviso ou faltando.
+
+Em servidores com **NVSwitch** (H100 SXM5, H200 SXM e B300), a rodada do NCCL **com P2P** passa pelo NVLink e é a rodada oficial do NVLink. Se ela travar, falhar, terminar incompleta ou corromper dados, o resultado é **INCONCLUSIVO** (não REPROVADO), com a indicação de que a falha foi no uso do NVLink. A rodada sem P2P continua sendo o critério de aprovação do NCCL.
 
 O relatório também traz os **eventos críticos do BMC (SEL)**, separando os registrados durante o teste (que entram como avisos) do histórico anterior. Os eventos novos são identificados pelo número do registro, porque o relógio do BMC pode estar errado.
 
@@ -163,12 +167,14 @@ O servidor é **REPROVADO** se ocorrer qualquer um dos itens abaixo.
 |---|---|
 | Inventário | Menos de 8 GPUs no PCIe ou no driver; GPU com link PCIe abaixo da geração máxima suportada pela própria GPU (ex.: L40S = Gen4, RTX PRO 6000 Blackwell = Gen5) ou com largura menor que x16; GPU pendente de reboot (*Recovery Action*) |
 | DCGM | Qualquer teste com `FAIL`; qualquer `WARN` maligno (ECC, Xid, throttling, PCIe, energia, desempenho abaixo do limite ou aviso não catalogado); GPU caiu do barramento ou travou (pendente de reset) |
-| NCCL | Corrupção de dados (`#wrong` ≠ 0 ou `Out of bounds values` ≠ 0) em qualquer rodada; teste incompleto; banda abaixo de `MIN_BUSBW_GBPS` (se definido); GPU em falha na verificação de saúde ao fim da etapa |
+| NCCL | Corrupção de dados (`#wrong` ≠ 0 ou `Out of bounds values` ≠ 0) na rodada sem P2P, ou na rodada com P2P em servidores sem NVSwitch; teste incompleto; banda abaixo de `MIN_BUSBW_GBPS` (se definido); GPU em falha na verificação de saúde ao fim da etapa |
 | vLLM | Falha na execução do benchmark (exceto por dependência faltando); GPU em falha na verificação de saúde ao fim da etapa |
 | Telemetria | GPU acima de **90 °C**; throttling térmico, HW Slowdown ou Power Brake; GPU que não atinge, sob carga, a geração PCIe máxima que ela suporta; erros ECC não corrigidos; `nvidia-smi` sem resposta |
 | Kernel | Xid crítico (48, 61, 62, 63, 64, 74, 79, 92, 94, 95, 119, 120, 154) ou *GPU has fallen off the bus* |
 
-Problemas de configuração do ambiente (dependência faltando, container Docker sem acesso às GPUs, CUDA abaixo do mínimo, pacotes não instalados, espaço em disco insuficiente, token sem acesso ao modelo, Fabric Manager sem concluir) **não reprovam**: a etapa afetada fica como NÃO EXECUTADO e o resultado, INCONCLUSIVO.
+Problemas de configuração do ambiente (dependência faltando, container Docker sem acesso às GPUs, CUDA ou driver abaixo do mínimo do perfil, MIG habilitado, pacotes não instalados, espaço em disco insuficiente, token sem acesso ao modelo, Fabric Manager sem concluir) **não reprovam**: a etapa afetada fica como NÃO EXECUTADO e o resultado, INCONCLUSIVO.
+
+Problemas de **NVLink** em servidores com NVSwitch também deixam o resultado **INCONCLUSIVO**, com a causa: falha na rodada do NCCL com NVLink, quantidade de links NVLink ativos diferente entre as GPUs, GPU sem nenhum link ativo ou NVSwitch não detectado quando o perfil exige. Um servidor com modelos de GPU diferentes fica como **NÃO EXECUTADO**.
 
 Ficam **apenas registrados**, sem reprovar: o throughput do vLLM, a banda do NCCL (enquanto `MIN_BUSBW_GBPS=0`), a indisponibilidade de P2P, os avisos benignos do DCGM (Persistence Mode, recurso não suportado, modo MIG) e os Xids não críticos.
 
@@ -215,11 +221,50 @@ Os Módulos 3 e 5 aceitam `--dependencias`, que só verifica (e corrige o que pu
 
 ---
 
+## Perfis de GPU
+
+O `perfis_gpu.conf` descreve os requisitos de cada modelo. O perfil é identificado em duas etapas:
+
+1. **Antes do driver:** pelo ID PCI das GPUs no `lspci` (num Ubuntu limpo ainda não há `nvidia-smi`).
+2. **Depois do driver:** pelo nome informado pelo `nvidia-smi`, que tem prioridade.
+
+O hardware detectado sempre vale mais que o perfil: divergências (ID PCI não cadastrado, NVSwitch presente sem estar no perfil, geração PCIe diferente) viram `AVISO DE PERFIL` no relatório, não correção silenciosa. GPU sem perfil segue o comportamento genérico; servidor com modelos diferentes fica NÃO EXECUTADO. O perfil detectado fica em `inventario/perfil_gpu.txt` e aparece no cabeçalho do relatório.
+
+| Perfil | ID PCI | CC | CUDA mín. | Driver mín. | NVSwitch / FM | NVLink | PCIe | Memória | Potência | MIG |
+|---|---|---|---|---|---|---|---|---|---|---|
+| `a100-80gb-pcie` | `20b5` | 8.0 | 12.8 | 570.26 | não | ponte opcional | Gen4 | 80 GB | 300 W | sim |
+| `h100-pcie` | `2331` | 9.0 | 12.8 | 570.26 | não | ponte opcional | Gen5 | 80 GB | 350 W | sim |
+| `h100-sxm5` | `2330` | 9.0 | 12.8 | 570.26 | sim (NSCQ) | via NVSwitch | Gen5 | 80 GB | 700 W | sim |
+| `h200-sxm` | `2335` (a confirmar) | 9.0 | 12.8 | 570.26 | sim (NSCQ) | via NVSwitch | Gen5 | 141 GB | 700 W | sim |
+| `l40s` | `26b9` | 8.9 | 12.8 | 570.26 | não | não | Gen4 | 48 GB | 350 W | não |
+| `rtx-pro-6000-bse` | `2bb5` (a confirmar) | 12.0 | 12.8 | 570.26 | não | não | Gen5 | 96 GB | 600 W | sim |
+| `b300-sxm6` | `3182` | 10.3 | 12.9 | 575.51.03 | sim (NVLSM, NVSDM, ferramentas IB) | via NVSwitch | Gen6 | 288 GB | 1100 W | ? |
+
+O que o perfil muda:
+
+- **Driver:** se o driver instalado estiver abaixo do mínimo do perfil, o Módulo 1 atualiza o `nvidia-open` pelo repositório NVIDIA e reinicia (uma tentativa). Se não conseguir, gera `ALERTA CRITICO DE SOFTWARE` (resultado INCONCLUSIVO).
+- **CUDA Toolkit:** o mínimo passa a ser o do perfil (B300 exige 12.9, por causa da arquitetura `sm_103`).
+- **NVSwitch e NVLink:** em perfil com NVSwitch, o Módulo 1 confere o estado de Fabric e os links NVLink ativos de cada GPU (`inventario/nvlink.txt`); a rodada do NCCL com P2P vira a rodada oficial do NVLink. Em perfil com ponte NVLink opcional, pontes em só parte das GPUs geram aviso.
+- **PCIe:** a geração máxima informada pela própria GPU continua sendo a referência; o perfil só gera aviso quando diverge.
+- **MIG:** se estiver habilitado, o Módulo 1 desativa; se não conseguir, gera pendência.
+- **Potência:** limite atual abaixo do padrão da GPU (power capping) gera `AVISO DE PLATAFORMA`.
+- **DCGM:** mensagens catalogadas no campo `dcgm_benignos` do perfil são tratadas como avisos benignos. O campo começa vazio e só deve ser preenchido com base no JSON de uma execução real do modelo.
+- **Temperatura:** o critério continua o mesmo para todos os modelos (`MAX_GPU_TEMP_C`, lido de `temperature.gpu`).
+
+IDs marcados como "a confirmar" vieram de fontes secundárias. Na primeira homologação desses modelos, o relatório traz um `AVISO DE PERFIL` confirmando ou corrigindo o ID; atualize o `perfis_gpu.conf` com o `lspci -nn` do servidor.
+
+Fontes dos valores: página oficial [CUDA GPUs](https://developer.nvidia.com/cuda/gpus) (capacidade de computação); notas de versão do CUDA 12.8 e 12.9 (arquiteturas `sm_120` e `sm_103`) e tabela de compatibilidade de drivers do CUDA Toolkit (driver mínimo); [guia de instalação do DCGM](https://docs.nvidia.com/datacenter/dcgm/latest/installation.html) (NSCQ para Hopper, NVSDM para Blackwell); [guia do Fabric Manager](https://docs.nvidia.com/datacenter/tesla/fabric-manager-user-guide/index.html) (NVLSM nas plataformas com NVSwitch de quarta geração); datasheets NVIDIA de cada modelo (NVLink, PCIe, memória, potência, MIG); lista de chips suportados do driver NVIDIA (IDs PCI); e o `lspci`/`nvidia-smi` de servidores homologados (IDs da L40S e da B300, PCIe Gen6 e 1100 W da B300).
+
+Para referências de desempenho (banda do NCCL e throughput do vLLM) não há valor oficial: cada homologação gera `relatorios/baseline_<perfil>_<host>_<data>.csv`. Como os servidores são reinstalados depois do teste, guarde esses arquivos (eles vão no pacote `.tar.gz`) para montar a referência de cada modelo.
+
+---
+
 ## Detalhes dos módulos
 
 ### Módulo 1 — Inventário e preparação do ambiente
 
 - **Prepara o sistema de pacotes:** desativa as atualizações automáticas do Ubuntu durante o teste (elas travam o apt e instalam kernel novo), espera instalações em andamento e conclui instalações interrompidas. Se a instalação quebrada for de um kernel diferente do que está em uso (caso típico: o DKMS não consegue compilar o módulo NVIDIA para o kernel novo), remove esses pacotes e trava o kernel. Em qualquer outro caso, emite um único `AVISO DE SOFTWARE` com a causa. O registro completo fica em `inventario/pacotes_reparo.log`.
+- Identifica o **perfil da GPU** (veja [Perfis de GPU](#perfis-de-gpu)) e aplica os requisitos dele: driver e CUDA mínimos, NVSwitch, links NVLink, MIG desligado e limite de potência.
 - Verifica as dependências de cada componente que instala (veja [Verificação de dependências](#verificação-de-dependências)) e começa um registro novo em `inventario/dependencias.txt` a cada execução.
 - Se o **driver NVIDIA** estiver ausente, instala o `nvidia-open` (com os headers do kernel) e pede reboot, com código de saída `4`. Rodando sozinho, o próprio módulo avisa e reinicia o servidor em 60 segundos. Avisa se o Secure Boot estiver habilitado, porque ele pode impedir o carregamento do módulo do driver.
 - **Fabric Manager** (só em servidores com NVSwitch: H100, H200 e B300 SXM): no Blackwell, garante primeiro as dependências do NVLSM (`rdma-core`, `infiniband-diags` com o `ibstat`, módulo `ib_umad`); instala o Fabric Manager na mesma versão do driver (mais NVSDM e NVLSM no Blackwell), ativa o serviço e espera o treinamento do NVLink concluir (até `FM_WAIT_MAX`, 10 minutos). Se o repositório não tiver Fabric Manager para a versão do driver, realinha driver e Fabric Manager pelo repositório NVIDIA e reinicia o servidor (código `4`). Se mesmo assim o fabric não concluir, registra `NAO EXECUTADO` com a causa: sem o fabric, o CUDA não inicializa e os testes dariam falsas reprovações.
@@ -251,7 +296,9 @@ Os Módulos 3 e 5 aceitam `--dependencias`, que só verifica (e corrige o que pu
 ### Módulo 3 — NCCL AllReduce
 
 - Compila o `nccl-tests` para a arquitetura detectada das GPUs (por exemplo, L40S = `sm_89` e RTX PRO 6000 Blackwell = `sm_120`), usando o CUDA e a NCCL do Módulo 1.
-- **Rodada 1, com P2P (diagnóstico):** timeout de 10 minutos. Se travar ou falhar, é registrada como "P2P indisponível". Em plataformas com ACS/IOMMU (como o XE7745) o P2P nativo pode ser restrito.
+- **Rodada 1, com P2P:** timeout de 10 minutos.
+  - **Servidor com NVSwitch:** passa pelo NVLink e é a rodada oficial do NVLink. O transporte usado pelo NCCL fica registrado (`NCCL_DEBUG=INFO`, só no arquivo). Se travar, falhar, terminar incompleta ou corromper dados, o resumo traz `NVLINK FALHOU: <motivo>` e o orquestrador marca a etapa como INCONCLUSIVO.
+  - **Demais servidores (diagnóstico):** se travar ou falhar, é registrada como "P2P indisponível". Em plataformas com ACS/IOMMU (como o XE7745) o P2P nativo pode ser restrito.
 - **Rodada 2, sem P2P (`NCCL_P2P_DISABLE=1`):** é o critério oficial de aprovação.
 - Gera `benchmark/nccl_resumo.txt` com a banda das duas rodadas, a integridade dos dados e o commit do `nccl-tests` usado.
 
@@ -343,12 +390,12 @@ Atualizações de BIOS e trocas de slot no servidor do cliente devem ser combina
 ```
 ~/homologacao/
 ├── 01_inventario_log_de_execucao.txt   # Log da preparação e da auditoria de hardware
-├── inventario/                         # Hardware, kernel, topologia, PCIe, versões e dependencias.txt
+├── inventario/                         # Hardware, kernel, topologia, PCIe, versões, dependencias.txt, perfil_gpu.txt e nvlink.txt
 ├── dcgm/                               # JSON de cada nível e log do Módulo 2
 ├── stress/                             # CSV de telemetria e log do kernel (Módulo 4)
 ├── benchmark/                          # Saídas e resumos do NCCL e do vLLM, dataset, nccl-tests
 ├── logs/                               # Log de execução do NCCL e log completo do vLLM
-└── relatorios/                         # Relatório final, pacote .tar.gz e log do orquestrador
+└── relatorios/                         # Relatório final, pacote .tar.gz, log do orquestrador e registro de baseline
 ```
 
 ---
