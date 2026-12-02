@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 0: Orquestrador da Homologacao (v8 - plataforma nao pronta e configuracao separadas de hardware (INCONCLUSIVO) + eventos do BMC + execucao direto do GitHub + instalacao do driver com reboot + PCIe pelo maximo da GPU + diagnostico de P2P/IOMMU + GPU em falha e consequencias + DCGM em triagem/estresse + linha do tempo)
+# Modulo 0: Orquestrador da Homologacao (v9 - etapas decididas pela verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta e configuracao separadas de hardware (INCONCLUSIVO) + eventos do BMC + execucao direto do GitHub + instalacao do driver com reboot + PCIe pelo maximo da GPU + diagnostico de P2P/IOMMU + GPU em falha e consequencias + DCGM em triagem/estresse + linha do tempo)
 # Executa os modulos no fluxo recomendado: inventario, telemetria, DCGM triagem (niveis 1-2), NCCL,
 # vLLM e DCGM estresse (niveis 3-4). Uma falha de teste nao interrompe a bateria; so quando uma GPU
 # entra em falha (travada ou fora do barramento) as etapas seguintes deixam de ser executadas.
@@ -34,7 +34,7 @@ CRITICAL_XIDS="48 61 62 63 64 74 79 92 94 95 119 120 154"
 # Repositorio de onde os modulos sao baixados quando nao estao no mesmo diretorio
 REPO_RAW="${GPU_HOMOLOG_RAW:-https://raw.githubusercontent.com/ju-lindo-castro/GPU-Homolog}"
 REPO_REF="main"
-MODULES="01_inventario.sh 02_dcgm_diag_completo.sh 03_nccl_test.sh 04_telemetria.sh 05_vllm_benchmark.sh"
+MODULES="lib_dependencias.sh 01_inventario.sh 02_dcgm_diag_completo.sh 03_nccl_test.sh 04_telemetria.sh 05_vllm_benchmark.sh"
 
 usage() { echo "Uso: 00_homologacao.sh -t <HF_TOKEN> [-b <branch/tag>]"; exit 1; }
 
@@ -116,6 +116,10 @@ else
         fi
     done
 fi
+
+# Biblioteca de verificacao de dependencias: le o registro inventario/dependencias.txt gerado pelos modulos
+# shellcheck source=lib_dependencias.sh
+. "$SCRIPT_DIR/lib_dependencias.sh"
 
 declare -A ST_STATUS ST_DUR ST_DESC ST_T0 ST_T1
 STAGES=()
@@ -207,6 +211,9 @@ eval_dcgm() {
            if [ -n "$diag" ]; then
                ST_STATUS[$id]="NAO EXECUTADO"
                PENDENCIAS+=("$name: plataforma nao pronta, hardware nao avaliado ($diag).")
+           elif diag=$(dep_faltando "DCGM") && [ -n "$diag" ]; then
+               ST_STATUS[$id]="NAO EXECUTADO"
+               PENDENCIAS+=("$name: dependencia faltando, hardware nao avaliado ($diag).")
            else
                ST_STATUS[$id]="FALHOU"; MOTIVOS+=("$name: erro de software/utilitario (codigo $rc); diagnostico incompleto.")
            fi ;;
@@ -258,6 +265,9 @@ short_report() {
         echo ">>> RESULTADO: $status <<<"
         echo "  - $motivo"
         echo ""
+        echo "Dependencias (inventario/dependencias.txt):"
+        dep_summary
+        echo ""
         echo "Ultimas linhas do inventario:"
         tail -n 15 "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] /  /'
         echo "=================================================================="
@@ -308,10 +318,13 @@ if [ -n "$VLLM_MODEL" ]; then
     HF_CODE=$(curl -s -o /dev/null -w '%{http_code}' -I -L --max-time 30 -H "Authorization: Bearer $HF_TOKEN_ARG" \
         "https://huggingface.co/$VLLM_MODEL/resolve/main/config.json" 2>/dev/null)
     case "$HF_CODE" in
-        200) log "Token do Hugging Face: acesso ao modelo $VLLM_MODEL confirmado." ;;
+        200) log "Token do Hugging Face: acesso ao modelo $VLLM_MODEL confirmado."
+             dep_record "vLLM" "acesso do token ao modelo $VLLM_MODEL" "HTTP 200" "HTTP 200" OK ;;
         401|403) VLLM_PRE="o token do Hugging Face nao tem acesso ao modelo $VLLM_MODEL (HTTP $HF_CODE). Solicite acesso ao modelo na conta do token ou use outro token."
+                 dep_record "vLLM" "acesso do token ao modelo $VLLM_MODEL" "HTTP 200" "HTTP $HF_CODE (sem acesso)" FALTANDO
                  log "ATENCAO: $VLLM_PRE O benchmark vLLM nao sera executado." ;;
-        *) AVISOS+=("vLLM: nao foi possivel verificar o acesso ao modelo $VLLM_MODEL (HTTP ${HF_CODE:-sem resposta}); o benchmark sera tentado assim mesmo.") ;;
+        *) dep_record "vLLM" "acesso do token ao modelo $VLLM_MODEL" "HTTP 200" "HTTP ${HF_CODE:-sem resposta}" AVISO
+           AVISOS+=("vLLM: nao foi possivel verificar o acesso ao modelo $VLLM_MODEL (HTTP ${HF_CODE:-sem resposta}); o benchmark sera tentado assim mesmo.") ;;
     esac
 fi
 
@@ -322,6 +335,9 @@ fi
 if run_stage 2 "Telemetria (inicio)" ./04_telemetria.sh start; then
     ST_STATUS[2]="OK"; TELEMETRY_ON=true
     { read -r TEL_CSV; read -r TEL_KLOG; } < /run/homologacao-telemetria.files
+elif TEL_DEP=$(dep_faltando "Telemetria") && [ -n "$TEL_DEP" ]; then
+    ST_STATUS[2]="NAO EXECUTADO"
+    PENDENCIAS+=("Telemetria (burn-in nao avaliado): dependencia faltando ($TEL_DEP).")
 else
     ST_STATUS[2]="FALHOU"
     MOTIVOS+=("Telemetria nao iniciou: temperatura, throttling e PCIe sob carga nao puderam ser verificados.")
@@ -339,14 +355,33 @@ eval_dcgm 3 "$RC" "$DCGM_LOG_T" "DCGM triagem"
 # ==============================================================================
 # Etapa 4: NCCL
 # ==============================================================================
+# Dependencias de uma etapa: verificacao do proprio modulo (--dependencias, que tambem corrige o que puder)
+# + itens FALTANDO registrados pelo Modulo 1 (ex.: CUDA sem suporte a arquitetura das GPUs)
+NCCL_DEP_RE="CUDA Toolkit|NCCL|nccl-tests"
+VLLM_DEP_RE="Docker|vLLM"
+nccl_dep_ok() {
+    local out rc
+    out=$(cd "$SCRIPT_DIR" && HOME="$REAL_HOME" HOMOLOG_ORQUESTRADOR=1 ./03_nccl_test.sh --dependencias 2>&1 < /dev/null); rc=$?
+    echo "$out" >> "$ORCH_LOG"
+    NCCL_DEP=$(dep_faltando "$NCCL_DEP_RE")
+    [ "$rc" -eq 0 ] && [ -z "$NCCL_DEP" ]
+}
+vllm_dep_ok() {
+    local out rc
+    out=$(cd "$SCRIPT_DIR" && HOME="$REAL_HOME" HOMOLOG_ORQUESTRADOR=1 ./05_vllm_benchmark.sh --dependencias 2>&1 < /dev/null); rc=$?
+    echo "$out" >> "$ORCH_LOG"
+    VLLM_DEP=$(dep_faltando "$VLLM_DEP_RE")
+    [ "$rc" -eq 0 ] && [ -z "$VLLM_DEP" ]
+}
+
 NCCL_SUM=""
 PKG_CAUSE=""; grep -q "AVISO DE SOFTWARE: sistema de pacotes quebrado" "$INV_LOG" 2>/dev/null && PKG_CAUSE=" (sistema de pacotes quebrado: ver inventario)"
 if [ "$GPU_FAILED" = true ]; then
     skip_stage 4 "Teste NCCL (AllReduce, com e sem P2P)"
-elif [ ! -x /usr/local/cuda/bin/nvcc ] || ! dpkg -s libnccl-dev &>/dev/null; then
-    skip_config_stage 4 "Teste NCCL (AllReduce, com e sem P2P)" "CUDA Toolkit ou NCCL nao instalados${PKG_CAUSE}."
+elif ! nccl_dep_ok; then
+    skip_config_stage 4 "Teste NCCL (AllReduce, com e sem P2P)" "dependencia faltando: ${NCCL_DEP:-ver $ORCH_LOG}${PKG_CAUSE}."
 else
-    NCCL_ERR=""
+    NCCL_ERR=""; NCCL_CFG=""
     run_stage 4 "Teste NCCL (AllReduce, com e sem P2P)" ./03_nccl_test.sh
     RC=$?
     NCCL_SUM="$BASE_DIR/benchmark/nccl_resumo.txt"
@@ -355,10 +390,16 @@ else
         0) ST_STATUS[4]="APROVADO" ;;
         3) ST_STATUS[4]="REPROVADO"
            while IFS= read -r a; do MOTIVOS+=("NCCL: ${a#  - }"); done < <(grep "^  - " "${NCCL_SUM:-/dev/null}") ;;
-        *) ST_STATUS[4]="FALHOU"; NCCL_ERR="NCCL: erro de execucao (codigo $RC); teste incompleto." ;;
+        *) NCCL_CFG=$(dep_faltando "$NCCL_DEP_RE")
+           if [ -n "$NCCL_CFG" ]; then
+               ST_STATUS[4]="NAO EXECUTADO"   # dependencia falhou durante a etapa (ex.: compilacao do nccl-tests)
+           else
+               ST_STATUS[4]="FALHOU"; NCCL_ERR="NCCL: erro de execucao (codigo $RC); teste incompleto."
+           fi ;;
     esac
     # Se uma GPU travou durante o NCCL, a falha primaria e esta etapa (e nao um erro de execucao)
     if post_stage_health 4 "NCCL"; then
+        [ -n "${NCCL_CFG:-}" ] && PENDENCIAS+=("Teste NCCL (AllReduce, com e sem P2P): dependencia faltando: $NCCL_CFG${PKG_CAUSE}.")
         [ -n "${NCCL_ERR:-}" ] && MOTIVOS+=("$NCCL_ERR")
     fi
 fi
@@ -369,21 +410,27 @@ fi
 VLLM_SUM=""
 if [ "$GPU_FAILED" = true ]; then
     skip_stage 5 "Benchmark de inferencia vLLM"
-elif ! command -v docker &>/dev/null || ! docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
-    skip_config_stage 5 "Benchmark de inferencia vLLM" "Docker ou runtime NVIDIA do Docker indisponivel${PKG_CAUSE}."
 elif [ -n "$VLLM_PRE" ]; then
     skip_config_stage 5 "Benchmark de inferencia vLLM" "$VLLM_PRE"
+elif ! vllm_dep_ok; then
+    skip_config_stage 5 "Benchmark de inferencia vLLM" "dependencia faltando: ${VLLM_DEP:-ver $ORCH_LOG}${PKG_CAUSE}."
 else
     run_stage 5 "Benchmark de inferencia vLLM" ./05_vllm_benchmark.sh
     RC=$?
     VLLM_SUM=$(newest "$BASE_DIR/benchmark" "vllm_resumo_*.txt")
+    VLLM_CFG=""
     if [ "$RC" -eq 0 ]; then
         ST_STATUS[5]="APROVADO"
     else
-        ST_STATUS[5]="FALHOU"
+        VLLM_CFG=$(dep_faltando "$VLLM_DEP_RE")
+        if [ -n "$VLLM_CFG" ]; then ST_STATUS[5]="NAO EXECUTADO"; else ST_STATUS[5]="FALHOU"; fi
     fi
     if post_stage_health 5 "vLLM" && [ "$RC" -ne 0 ]; then
-        MOTIVOS+=("vLLM: o benchmark falhou (codigo $RC). Ver log completo em $BASE_DIR/logs.")
+        if [ -n "$VLLM_CFG" ]; then
+            PENDENCIAS+=("Benchmark de inferencia vLLM: dependencia faltando: $VLLM_CFG.")
+        else
+            MOTIVOS+=("vLLM: o benchmark falhou (codigo $RC). Ver log completo em $BASE_DIR/logs.")
+        fi
     fi
 fi
 VLLM_TPUT=$(grep -i "Throughput" "${VLLM_SUM:-/dev/null}" 2>/dev/null | tail -n1 | sed 's/^ *//')
@@ -690,6 +737,11 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
     for id in "${STAGES[@]}"; do
         printf "  [%-13s] %s. %-45s %s\n" "${ST_STATUS[$id]:-?}" "$id" "${ST_DESC[$id]}" "$(fmt_dur "${ST_DUR[$id]:-0}")"
     done
+    echo ""
+    echo "------------------------------------------------------------------"
+    echo "DEPENDENCIAS (verificadas antes e depois de cada instalacao)"
+    echo "------------------------------------------------------------------"
+    dep_summary
     echo ""
     echo "------------------------------------------------------------------"
     echo "LINHA DO TEMPO"

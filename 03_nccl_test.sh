@@ -1,9 +1,21 @@
 #!/bin/bash
-# Modulo 3: Teste de Comunicacao NCCL (AllReduce) - Versao Universal (v13 - criterio de aprovacao + CUDA/NCCL do Modulo 1 + rodadas com e sem P2P + arquitetura detectada)
+# Modulo 3: Teste de Comunicacao NCCL (AllReduce) - Versao Universal (v14 - verificacao de dependencias (lib_dependencias.sh) e modo --dependencias + criterio de aprovacao + CUDA/NCCL do Modulo 1 + rodadas com e sem P2P + arquitetura detectada)
+
+# Uso: ./03_nccl_test.sh                  executa o teste
+#      ./03_nccl_test.sh --dependencias    apenas verifica (e corrige, se possivel) as dependencias; codigo 0 = prontas
+# Codigos de saida: 0 = aprovado | 1 = erro de execucao ou dependencia faltando | 3 = reprovado
 
 set -eo pipefail
 
 BASE_DIR="$HOME/homologacao"
+# Biblioteca de verificacao de dependencias (fica no mesmo diretorio dos modulos)
+DEP_LIB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/lib_dependencias.sh"
+if [ ! -f "$DEP_LIB" ]; then
+    echo "ERRO: $DEP_LIB nao encontrado. Baixe o pacote completo do GPU-Homolog (todos os arquivos no mesmo diretorio)."
+    exit 1
+fi
+# shellcheck source=lib_dependencias.sh
+. "$DEP_LIB"
 
 ensure_dir() {
     local dir_path="$1"
@@ -22,24 +34,43 @@ log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
-log "--- Iniciando Script de Teste NCCL (Modo Universal v13) ---"
+log "--- Iniciando Script de Teste NCCL (Modo Universal v14) ---"
 
-# CUDA Toolkit e NCCL sao instalados pelo Modulo 1 (versoes alinhadas ao driver)
+# ==============================================================================
+# Dependencias: CUDA Toolkit e NCCL (instalados pelo Modulo 1, versoes alinhadas ao driver),
+# ferramentas de compilacao do nccl-tests (instaladas aqui se faltarem) e o codigo do nccl-tests
+# ==============================================================================
 CUDA_HOME=/usr/local/cuda
-if [ ! -x "$CUDA_HOME/bin/nvcc" ] || ! dpkg -s libnccl-dev >/dev/null 2>&1; then
-    log "ERRO: CUDA Toolkit ($CUDA_HOME) ou NCCL (libnccl-dev) ausentes. Execute o Modulo 1 primeiro."
+check_deps() {
+    local ok=0
+    if [ -x "$CUDA_HOME/bin/nvcc" ]; then
+        dep_record "CUDA Toolkit" "nvcc" "instalado em $CUDA_HOME" "$("$CUDA_HOME/bin/nvcc" --version 2>/dev/null | grep -oE 'release [0-9.]+' || true)" OK
+    else
+        dep_record "CUDA Toolkit" "nvcc" "instalado em $CUDA_HOME" "ausente (execute o Modulo 1)" FALTANDO; ok=1
+    fi
+    dep_pkg "NCCL" libnccl2 nao-instalar || ok=1
+    dep_pkg "NCCL" libnccl-dev nao-instalar || ok=1
+    dep_cmd "nccl-tests" git git || ok=1
+    dep_cmd "nccl-tests" make make || ok=1
+    dep_cmd "nccl-tests" g++ g++ || ok=1
+    if [ -d "$BASE_DIR/benchmark/nccl-tests/.git" ]; then
+        dep_record "nccl-tests" "codigo-fonte" "copia local ou acesso ao GitHub" "copia local em $BASE_DIR/benchmark/nccl-tests" OK
+    elif dep_url "nccl-tests" "GitHub (github.com/NVIDIA/nccl-tests)" "https://github.com/NVIDIA/nccl-tests"; then
+        :
+    else
+        dep_record "nccl-tests" "codigo-fonte" "copia local ou acesso ao GitHub" "sem copia local e sem acesso ao GitHub" FALTANDO; ok=1
+    fi
+    return "$ok"
+}
+if ! check_deps; then
+    log "ERRO: DEPENDENCIA FALTANDO: $(dep_faltando "CUDA Toolkit|NCCL|nccl-tests")"
     exit 1
 fi
-log "CUDA: $("$CUDA_HOME/bin/nvcc" --version | grep -oE 'release [0-9.]+' || true) | NCCL: $(dpkg-query -W -f='${Version}' libnccl2 2>/dev/null || true)"
-
-MISSING_PKGS=""
-for pkg in git make; do
-    dpkg -s "$pkg" >/dev/null 2>&1 || MISSING_PKGS="$MISSING_PKGS $pkg"
-done
-if [ -n "$MISSING_PKGS" ]; then
-    sudo apt-get update -y &>/dev/null || log "AVISO: apt-get update falhou; seguindo com os repositorios atuais."
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $MISSING_PKGS &>> "$LOG_FILE"
+if [ "${1:-}" = "--dependencias" ]; then
+    log "Dependencias do teste NCCL prontas."
+    exit 0
 fi
+log "CUDA: $("$CUDA_HOME/bin/nvcc" --version | grep -oE 'release [0-9.]+' || true) | NCCL: $(dpkg-query -W -f='${Version}' libnccl2 2>/dev/null || true)"
 
 export PATH=$CUDA_HOME/bin:$PATH
 
@@ -47,8 +78,13 @@ export PATH=$CUDA_HOME/bin:$PATH
 NCCL_TESTS_REF=""
 
 cd "$BASE_DIR/benchmark"
-if [ ! -d "nccl-tests" ]; then
-    git clone https://github.com/NVIDIA/nccl-tests.git &>> "$LOG_FILE"
+if [ ! -d "nccl-tests/.git" ]; then
+    rm -rf nccl-tests
+    if ! git clone https://github.com/NVIDIA/nccl-tests.git &>> "$LOG_FILE"; then
+        dep_record "nccl-tests" "codigo-fonte" "copia local ou acesso ao GitHub" "git clone falhou: $(tail -n1 "$LOG_FILE")" FALTANDO
+        log "ERRO: DEPENDENCIA FALTANDO: nao foi possivel baixar o nccl-tests do GitHub."
+        exit 1
+    fi
 fi
 
 cd nccl-tests
@@ -84,8 +120,15 @@ else
 fi
 if make clean &>> "$LOG_FILE" && make "${MAKE_ARGS[@]}" &>> "$LOG_FILE"; then
     log "Compilacao concluida com sucesso."
+    dep_record "nccl-tests" "compilacao" "compila com CUDA e NCCL instalados" "ok (commit $NCCL_TESTS_COMMIT)" OK
 else
-    log "ERRO: Falha na compilacao. Verifique o log: $LOG_FILE"
+    dep_record "nccl-tests" "compilacao" "compila com CUDA e NCCL instalados" "$(grep -iE "error|fatal" "$LOG_FILE" | tail -n 2 | tr '\n' ' ')" FALTANDO
+    log "ERRO: DEPENDENCIA FALTANDO: falha na compilacao do nccl-tests. Verifique o log: $LOG_FILE"
+    exit 1
+fi
+# O binario precisa encontrar a NCCL e o runtime do CUDA ao executar
+if ! dep_ldd "nccl-tests" "$PWD/build/all_reduce_perf"; then
+    log "ERRO: DEPENDENCIA FALTANDO: $(dep_faltando "nccl-tests")"
     exit 1
 fi
 

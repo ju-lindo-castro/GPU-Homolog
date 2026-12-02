@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 2: Diagnostico DCGM Completo (v13 - plataforma nao pronta (Fabric Manager) separada de hardware + Gatekeeper de Saude PCIe/Hardware + Execucao como root + Avaliacao do JSON FAIL/WARN + deteccao de driver ausente + identificacao da GPU em falha + intervalo de niveis + modo --health)
+# Modulo 2: Diagnostico DCGM Completo (v14 - verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta (Fabric Manager) separada de hardware + Gatekeeper de Saude PCIe/Hardware + Execucao como root + Avaliacao do JSON FAIL/WARN + deteccao de driver ausente + identificacao da GPU em falha + intervalo de niveis + modo --health)
 # Uso: ./02_dcgm_diag_completo.sh [NIVEL_MAXIMO]          niveis 1 ate NIVEL_MAXIMO (padrao: 4). Ex.: ./02_dcgm_diag_completo.sh 2
 #      ./02_dcgm_diag_completo.sh <NIVEL_MIN> <NIVEL_MAX>  intervalo de niveis. Ex.: ./02_dcgm_diag_completo.sh 3 4
 #      ./02_dcgm_diag_completo.sh --health                 apenas verifica a saude das GPUs (sem rodar o DCGM)
@@ -52,6 +52,15 @@ fi
 log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$FULL_LOG"
 }
+
+# Biblioteca de verificacao de dependencias (fica no mesmo diretorio dos modulos)
+DEP_LIB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/lib_dependencias.sh"
+if [ ! -f "$DEP_LIB" ]; then
+    echo "ERRO: $DEP_LIB nao encontrado. Baixe o pacote completo do GPU-Homolog (todos os arquivos no mesmo diretorio)."
+    exit 1
+fi
+# shellcheck source=lib_dependencias.sh
+. "$DEP_LIB"
 
 # ==============================================================================
 # Gatekeeper de Hardware: Detecta GPU caida do barramento ou estado de Reboot
@@ -280,18 +289,18 @@ if ! check_gpu_health "Pre-Check Inicial"; then
     exit 2
 fi
 
-# Auto-Fix 1: Dependencias do NVVS (Resolucao do Signal 11 em sistemas multi-NUMA) + jq para leitura do JSON
-log "Verificando bibliotecas de topologia (NUMA) para o NVVS e o jq..."
-sudo apt-get update -y &>/dev/null || true
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libnuma1 numactl jq &>/dev/null || true
-
-if ! command -v jq &> /dev/null; then
-    log "ERRO DE SOFTWARE: jq nao encontrado e nao foi possivel instala-lo (necessario para avaliar o resultado do DCGM)."
+# Auto-Fix 1: Dependencias do NVVS (libnuma: evita o Signal 11 em sistemas multi-NUMA) + jq para leitura do JSON.
+# Registradas em inventario/dependencias.txt; uma dependencia faltando deixa o diagnostico como NAO EXECUTADO.
+log "Verificando as dependencias do DCGM (libnuma, numactl, jq, dcgmi)..."
+dep_pkg "DCGM" libnuma1 || true
+# numactl e opcional (o NVVS depende da libnuma1): se faltar, apenas aviso
+dep_cmd "DCGM" numactl numactl || dep_record "DCGM" "comando numactl" "disponivel (opcional)" "ausente: $DEP_LAST_ERR" AVISO
+if ! dep_cmd "DCGM" jq jq; then
+    log "ERRO DE SOFTWARE: DEPENDENCIA FALTANDO: jq (necessario para avaliar o resultado do DCGM)."
     exit 1
 fi
-
-if ! command -v dcgmi &> /dev/null; then
-    log "ERRO DE SOFTWARE: dcgmi nao encontrado. Execute o Modulo 1 primeiro."
+if ! dep_cmd "DCGM" dcgmi -; then
+    log "ERRO DE SOFTWARE: DEPENDENCIA FALTANDO: dcgmi nao encontrado. Execute o Modulo 1 primeiro."
     exit 1
 fi
 

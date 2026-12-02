@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 4: Telemetria em Background - Versao Universal (v10 - start/stop/status, log de kernel continuo, timeout, metricas estendidas e deteccao de driver ausente)
+# Modulo 4: Telemetria em Background - Versao Universal (v11 - verificacao de dependencias (lib_dependencias.sh) + start/stop/status, log de kernel continuo, timeout, metricas estendidas e deteccao de driver ausente)
 # Uso: ./04_telemetria.sh start | stop | status
 
 # Garante execucao como root: necessario para ler o dmesg (Ubuntu restringe a usuarios comuns)
@@ -13,6 +13,15 @@ REAL_USER="${SUDO_USER:-$USER}"
 REAL_HOME=$(getent passwd "$REAL_USER" | cut -d: -f6)
 BASE_DIR="$REAL_HOME/homologacao"
 STRESS_DIR="$BASE_DIR/stress"
+
+# Biblioteca de verificacao de dependencias (fica no mesmo diretorio dos modulos)
+DEP_LIB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/lib_dependencias.sh"
+if [ ! -f "$DEP_LIB" ]; then
+    echo "ERRO: $DEP_LIB nao encontrado. Baixe o pacote completo do GPU-Homolog (todos os arquivos no mesmo diretorio)."
+    exit 1
+fi
+# shellcheck source=lib_dependencias.sh
+. "$DEP_LIB"
 
 PID_FILE="/run/homologacao-telemetria.pid"
 STATE_FILE="/run/homologacao-telemetria.files"
@@ -87,6 +96,16 @@ cmd_start() {
     fi
     if is_running; then
         echo "Telemetria ja esta em execucao (PID $(cat "$PID_FILE")). Use '$0 stop' antes de iniciar outra."
+        exit 1
+    fi
+    # Dependencias do coletor: execucao em background (setsid/nohup), timeout e leitura continua do dmesg
+    local deps_ok=0
+    dep_cmd "Telemetria" setsid util-linux >/dev/null || deps_ok=1
+    dep_cmd "Telemetria" nohup coreutils >/dev/null || deps_ok=1
+    dep_cmd "Telemetria" timeout coreutils >/dev/null || deps_ok=1
+    dep_check "Telemetria" "leitura do log do kernel (dmesg)" "permitida" AVISO timeout 10 dmesg -T >/dev/null || true
+    if [ "$deps_ok" -ne 0 ]; then
+        echo "ERRO: DEPENDENCIA FALTANDO: $(dep_faltando "Telemetria")"
         exit 1
     fi
     mkdir -p "$STRESS_DIR"

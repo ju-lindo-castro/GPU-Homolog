@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 1: Inventario e Preparacao do Ambiente (v15 - Driver NVIDIA automatico, Fabric Manager (NVSwitch), reparo do sistema de pacotes, DCGM 4, CUDA/NCCL alinhados ao driver, Docker/NVIDIA Container Toolkit, Auditoria PCIe e de GPUs)
+# Modulo 1: Inventario e Preparacao do Ambiente (v16 - Verificacao de dependencias de cada componente (lib_dependencias.sh), Driver NVIDIA automatico, Fabric Manager (NVSwitch), reparo do sistema de pacotes, DCGM 4, CUDA/NCCL alinhados ao driver, Docker/NVIDIA Container Toolkit, Auditoria PCIe e de GPUs)
 # Codigos de saida: 0 = concluido | 1 = falha critica ou servidor em uso | 4 = driver NVIDIA (ou driver + Fabric Manager) instalado, reboot necessario
 # ATENCAO: altera o sistema (pacotes, servicos, kernel e reboot). Use somente em servidor dedicado ao teste.
 
@@ -16,7 +16,18 @@ log() {
     echo "[$(date +'%Y-%m-%d %H:%M:%S')] $1" | tee -a "$LOG_FILE"
 }
 
-log "--- Iniciando Script de Inventario (v15) ---"
+log "--- Iniciando Script de Inventario (v16) ---"
+
+# Biblioteca de verificacao de dependencias (fica no mesmo diretorio dos modulos)
+DEP_LIB="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)/lib_dependencias.sh"
+if [ ! -f "$DEP_LIB" ]; then
+    log "ERRO: $DEP_LIB nao encontrado. Baixe o pacote completo do GPU-Homolog (todos os arquivos no mesmo diretorio)."
+    exit 1
+fi
+# shellcheck source=lib_dependencias.sh
+. "$DEP_LIB"
+# Espaco livre minimo na raiz para os pacotes (CUDA Toolkit, DCGM, Docker): abaixo disso, so aviso
+MIN_ROOT_FREE_GB=25
 
 # ==============================================================================
 # Trava de seguranca: o GPU-Homolog altera o sistema (pacotes, servicos, kernel e reboot)
@@ -33,6 +44,9 @@ if [ -z "${HOMOLOG_IGNORAR_TRAVA:-}" ]; then
         exit 1
     fi
 fi
+
+# Cada execucao comeca um registro novo de dependencias ($BASE_DIR/inventario/dependencias.txt)
+dep_reset
 
 # ==============================================================================
 # Preparacao do sistema de pacotes (Ubuntu limpo)
@@ -135,23 +149,20 @@ if [ -n "$BROKEN" ]; then
     fi
 fi
 
-check_and_install() {
-    local cmd="$1"
-    local pkg="$2"
+# ==============================================================================
+# Dependencias do sistema base: sistema de pacotes, espaco em disco, ferramentas e acesso aos repositorios
+# ==============================================================================
+log "--- Verificacao de dependencias: sistema base ---"
+BROKEN=$(broken_packages)
+if [ -z "$BROKEN" ]; then
+    dep_record "Sistema base" "sistema de pacotes (dpkg)" "sem pacotes com erro" "consistente" OK
+else
+    dep_record "Sistema base" "sistema de pacotes (dpkg)" "sem pacotes com erro" "pacotes com erro: $(echo "$BROKEN" | tr '\n' ' ')" FALTANDO
+fi
+dep_disk "Sistema base" "pacotes (CUDA Toolkit, DCGM, Docker)" / "$MIN_ROOT_FREE_GB" AVISO
 
-    log "Etapa: Verificacao da ferramenta '$cmd' - Iniciado"
-    if ! command -v "$cmd" &> /dev/null; then
-        log "Etapa: Verificacao da ferramenta '$cmd' - Ausente. Instalando pacote '$pkg'..."
-        if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg" &>/tmp/err_install_${cmd}.log; then
-            log "Etapa: Verificacao da ferramenta '$cmd' - Finalizado (Instalado com sucesso)"
-        else
-            ERR=$(pkg_err /tmp/err_install_${cmd}.log)
-            log "Etapa: Verificacao da ferramenta '$cmd' - Erro: Falha na instalacao: $ERR"
-        fi
-    else
-        log "Etapa: Verificacao da ferramenta '$cmd' - Finalizado (Ja instalado)"
-    fi
-}
+# Ferramenta usada pela homologacao: instala o pacote se faltar (registro em dependencias.txt)
+check_and_install() { dep_cmd "Sistema base" "$1" "$2" || true; }
 
 check_and_install "wget" "wget"
 check_and_install "curl" "curl"
@@ -159,6 +170,23 @@ check_and_install "lspci" "pciutils"
 check_and_install "ipmitool" "ipmitool"
 check_and_install "lscpu" "util-linux"
 check_and_install "dmidecode" "dmidecode"
+check_and_install "gpg" "gnupg2"
+
+# Acesso aos enderecos usados pelas instalacoes e testes. Falha = aviso: um proxy pode bloquear
+# o teste e liberar o uso real; se a etapa que usa o endereco falhar, a causa fica registrada.
+dep_url "Sistema base" "repositorio NVIDIA CUDA" "https://developer.download.nvidia.com/compute/cuda/repos/" || true
+dep_url "Sistema base" "repositorio NVIDIA Container Toolkit" "https://nvidia.github.io/libnvidia-container/gpgkey" || true
+dep_url "Sistema base" "GitHub (nccl-tests)" "https://github.com" || true
+dep_url "Sistema base" "Docker Hub (imagem do vLLM)" "https://registry-1.docker.io/v2/" || true
+dep_url "Sistema base" "Hugging Face (modelo e dataset do vLLM)" "https://huggingface.co" || true
+
+# BMC: sem os modulos IPMI do kernel, o ipmitool nao le o SEL e os eventos do BMC somem do relatorio sem aviso
+log "--- Verificacao de dependencias: BMC/IPMI ---"
+if command -v ipmitool &> /dev/null; then
+    dep_kmod "BMC/IPMI" ipmi_devintf AVISO || true
+    dep_kmod "BMC/IPMI" ipmi_si AVISO || true
+    dep_check "BMC/IPMI" "acesso ao BMC (ipmitool sel info)" "responde" AVISO timeout 60 sudo ipmitool sel info || true
+fi
 
 # ==============================================================================
 # Repositorio oficial NVIDIA (CUDA) - usado pelo CUDA Toolkit, NCCL e DCGM
@@ -175,6 +203,11 @@ else
     else
         log "Etapa: Repositorio NVIDIA CUDA (cuda-keyring) - Erro: Falha ao configurar o repositorio para '$distribution'."
     fi
+fi
+if dpkg -s cuda-keyring &>/dev/null; then
+    dep_record "Sistema base" "repositorio NVIDIA CUDA (cuda-keyring)" "configurado" "$(dpkg-query -W -f='${Version}' cuda-keyring 2>/dev/null)" OK
+else
+    dep_record "Sistema base" "repositorio NVIDIA CUDA (cuda-keyring)" "configurado" "ausente (driver, CUDA, NCCL e DCGM dependem dele)" FALTANDO
 fi
 
 # ==============================================================================
@@ -215,11 +248,23 @@ else
         log "Falha Critica: nenhuma GPU NVIDIA encontrada no barramento PCIe. Abortando."
         exit 1
     fi
+    # Pre-requisitos: o modulo do kernel e compilado via DKMS para o kernel em uso
+    log "--- Verificacao de dependencias: driver NVIDIA (pre-requisitos) ---"
+    dep_pkg "Driver NVIDIA" "linux-headers-$(uname -r)" || true
+    dep_cmd "Driver NVIDIA" gcc gcc || true
+    dep_cmd "Driver NVIDIA" make make || true
+    dep_cmd "Driver NVIDIA" dkms dkms || true
     if command -v mokutil &> /dev/null && mokutil --sb-state 2>/dev/null | grep -qi "enabled"; then
         log "AVISO: Secure Boot habilitado. O modulo do driver pode nao carregar sem cadastrar a chave MOK; se isso ocorrer, desabilite o Secure Boot na BIOS."
+        dep_record "Driver NVIDIA" "Secure Boot" "desabilitado" "habilitado (o modulo pode nao carregar sem cadastrar a chave MOK)" AVISO
+    else
+        dep_record "Driver NVIDIA" "Secure Boot" "desabilitado" "desabilitado ou nao verificavel" OK
+    fi
+    if [ -d "$DEP_SYSMODULE/nouveau" ]; then
+        dep_record "Driver NVIDIA" "driver nouveau" "nao carregado" "carregado (o pacote nvidia-open o desativa no proximo boot)" AVISO
     fi
     log "Etapa: Instalacao do driver NVIDIA (open kernel modules) - Iniciado"
-    sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "linux-headers-$(uname -r)" &>/tmp/err_driver_install.log || true
+    : > /tmp/err_driver_install.log
     if [ -n "$DRIVER_PIN" ]; then
         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "nvidia-driver-pinning-$DRIVER_PIN" &>>/tmp/err_driver_install.log \
             || log "Etapa: Instalacao do driver NVIDIA - Aviso: nao foi possivel fixar o branch $DRIVER_PIN."
@@ -235,6 +280,15 @@ else
     fi
 fi
 
+# Dependencias de execucao do driver
+if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+    dep_record "Driver NVIDIA" "modulo do kernel nvidia" "carregado" "$(v=$(grep -oE "Kernel Module[^0-9]*[0-9.]+" /proc/driver/nvidia/version 2>/dev/null | head -n1); echo "${v:-carregado}")" OK
+    dep_record "Driver NVIDIA" "nvidia-smi" "responde" "$(timeout 30 nvidia-smi -L 2>/dev/null | grep -c "^GPU") GPU(s), driver $(timeout 30 nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)" OK
+elif command -v nvidia-smi &> /dev/null; then
+    dep_record "Driver NVIDIA" "nvidia-smi" "responde" "instalado, mas sem resposta (ver auditoria de hardware)" AVISO
+else
+    dep_record "Driver NVIDIA" "nvidia-smi" "responde" "driver ausente" FALTANDO
+fi
 
 # ==============================================================================
 # Fabric Manager: obrigatorio em servidores com NVSwitch (HGX/DGX SXM: H100/H200/B300 SXM).
@@ -279,6 +333,17 @@ if [ "$IS_NVSWITCH" = true ]; then
     DRV_BRANCH="${DRV_VER%%.*}"
     CC_MAJOR=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 | tr -d ' ')
     BLACKWELL=false; [ "${CC_MAJOR:-0}" -ge 10 ] 2>/dev/null && BLACKWELL=true
+
+    # Dependencias de execucao, antes de instalar ou reiniciar o servico.
+    # No Blackwell o Fabric Manager usa o NVLSM (Subnet Manager do NVLink), que precisa das
+    # ferramentas e dos modulos InfiniBand: sem o ibstat o servico falha ("ibstat command not found").
+    log "--- Verificacao de dependencias: Fabric Manager ---"
+    if [ "$BLACKWELL" = true ]; then
+        dep_pkg "Fabric Manager" rdma-core || true
+        dep_cmd "Fabric Manager" ibstat infiniband-diags || true
+        dep_kmod "Fabric Manager" ib_umad || true
+        [ -d "$DEP_SYSMODULE/mlx5_core" ] && { dep_kmod "Fabric Manager" mlx5_ib || true; }
+    fi
 
     if fabric_ready; then
         FMV=$(fm_version); log "Etapa: Fabric Manager - Finalizado (fabric concluido nas GPUs; Fabric Manager ${FMV:-versao nao identificada})"
@@ -361,6 +426,50 @@ if [ "$IS_NVSWITCH" = true ]; then
             log "NAO EXECUTADO: Fabric Manager nao concluiu o treinamento do NVLink (estado: $(fabric_states | sort -u | tr '\n' ' '); driver $DRV_VER; Fabric Manager ${INST_FM:-ausente} -> $(v=$(fm_version); echo "${v:-ausente}"); servico: $(systemctl is-active nvidia-fabricmanager 2>/dev/null || true)). Sem o fabric o CUDA nao inicializa e os testes dariam falsas reprovacoes. Log: ${FM_LOG_TAIL:-sem registros}"
         fi
     fi
+
+    # Dependencias de execucao do Fabric Manager (estado final). Com o fabric concluido, versao ou servico
+    # fora do esperado so geram aviso: o NVLink ja esta treinado e os testes podem rodar.
+    FM_MISS=FALTANDO; fabric_ready && FM_MISS=AVISO
+    FMV=$(fm_version)
+    if [ -z "$FMV" ]; then
+        dep_record "Fabric Manager" "nv-fabricmanager" "versao $DRV_VER" "ausente ou versao nao identificada" "$FM_MISS"
+    elif [ "$DRV_BRANCH" -lt 620 ] 2>/dev/null && [ "$FMV" != "$DRV_VER" ]; then
+        dep_record "Fabric Manager" "nv-fabricmanager" "versao $DRV_VER (igual ao driver)" "versao $FMV" "$FM_MISS"
+    else
+        dep_record "Fabric Manager" "nv-fabricmanager" "versao $DRV_VER" "versao $FMV" OK
+    fi
+    if systemctl is-active --quiet nvidia-fabricmanager 2>/dev/null; then
+        dep_record "Fabric Manager" "servico nvidia-fabricmanager" "ativo" "ativo" OK
+    else
+        dep_record "Fabric Manager" "servico nvidia-fabricmanager" "ativo" "$(systemctl is-active nvidia-fabricmanager 2>/dev/null || echo inexistente)" "$FM_MISS"
+    fi
+    if [ "$BLACKWELL" = true ]; then
+        # NVLSM: obrigatorio para o Fabric Manager no Blackwell. NVSDM: usado pelo DCGM para monitorar os NVSwitches
+        if _dep_pkg_installed nvlsm; then dep_record "Fabric Manager" "pacote nvlsm" "instalado" "$(_dep_pkg_version nvlsm)" OK
+        elif repo_has nvlsm; then dep_pkg "Fabric Manager" nvlsm || true
+        else dep_record "Fabric Manager" "pacote nvlsm" "instalado" "ausente e indisponivel no repositorio" FALTANDO; fi
+        if _dep_pkg_installed libnvsdm; then dep_record "DCGM" "pacote libnvsdm (NVSwitches)" "instalado" "$(_dep_pkg_version libnvsdm)" OK
+        elif repo_has libnvsdm && dep_apt_install libnvsdm; then dep_record "DCGM" "pacote libnvsdm (NVSwitches)" "instalado" "$(_dep_pkg_version libnvsdm)" CORRIGIDO
+        else dep_record "DCGM" "pacote libnvsdm (NVSwitches)" "instalado" "ausente: o DCGM nao monitora os NVSwitches" AVISO; fi
+        IB_CAS=$(ibstat -l 2>/dev/null | wc -l | tr -d ' ')
+        if [ "${IB_CAS:-0}" -gt 0 ]; then
+            dep_record "Fabric Manager" "adaptadores de gerencia (ibstat -l)" "listados" "$IB_CAS adaptador(es): $(ibstat -l 2>/dev/null | tr '\n' ' ')" OK
+        else
+            dep_record "Fabric Manager" "adaptadores de gerencia (ibstat -l)" "listados" "nenhum adaptador listado" AVISO
+        fi
+    else
+        NSCQ_PKG=$(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' 'libnvidia-nscq*' 2>/dev/null | awk '$1 ~ /^(ii|hi)$/ {print $2; exit}')
+        if [ -n "$NSCQ_PKG" ]; then
+            dep_record "DCGM" "pacote libnvidia-nscq (NVSwitches)" "instalado" "$NSCQ_PKG $(_dep_pkg_version "$NSCQ_PKG")" OK
+        else
+            dep_record "DCGM" "pacote libnvidia-nscq (NVSwitches)" "instalado" "ausente: o DCGM nao monitora os NVSwitches" AVISO
+        fi
+    fi
+    if fabric_ready; then
+        dep_record "Fabric Manager" "estado do fabric nas GPUs" "Completed/Success" "Completed/Success" OK
+    else
+        dep_record "Fabric Manager" "estado do fabric nas GPUs" "Completed/Success" "$(fabric_states | sort | uniq -c | tr -s ' ' | tr '\n' ';')" FALTANDO
+    fi
 fi
 
 # ==============================================================================
@@ -395,6 +504,14 @@ get_driver_cuda() {
 }
 DRIVER_CUDA=$(get_driver_cuda)
 CUDA_VER=""
+# Pre-requisito: o nvcc usa o g++ como compilador do host (nccl-tests e teste funcional do CUDA)
+log "--- Verificacao de dependencias: CUDA Toolkit (pre-requisitos) ---"
+dep_cmd "CUDA Toolkit" g++ g++ || true
+if [ -n "$DRIVER_CUDA" ]; then
+    dep_record "CUDA Toolkit" "CUDA suportado pelo driver" ">= $MIN_CUDA_VERSION" "$DRIVER_CUDA" "$(version_ge "$DRIVER_CUDA" "$MIN_CUDA_VERSION" && echo OK || echo FALTANDO)"
+else
+    dep_record "CUDA Toolkit" "CUDA suportado pelo driver" ">= $MIN_CUDA_VERSION" "nao foi possivel ler" FALTANDO
+fi
 log "Etapa: Instalacao do CUDA Toolkit - Iniciado (driver suporta ate CUDA ${DRIVER_CUDA:-desconhecido})"
 if [ -z "$DRIVER_CUDA" ]; then
     log "Etapa: Instalacao do CUDA Toolkit - Erro: nao foi possivel ler a versao de CUDA suportada pelo driver."
@@ -448,8 +565,79 @@ if [ -n "$CUDA_VER" ]; then
 fi
 
 # ==============================================================================
+# Dependencias de execucao do CUDA e da NCCL
+# Teste funcional: compila um kernel minimo para a arquitetura das GPUs e o executa em cada GPU.
+# A compilacao valida toolkit + g++ + suporte a arquitetura (falha = FALTANDO, bloqueia o NCCL).
+# A execucao valida driver + fabric; uma falha so gera aviso, porque pode ser defeito de hardware,
+# que e avaliado pelo DCGM (nao deve virar pendencia de configuracao).
+# ==============================================================================
+log "--- Verificacao de dependencias: CUDA Toolkit e NCCL ---"
+if [ -n "$CUDA_VER" ] && [ -x /usr/local/cuda/bin/nvcc ]; then
+    dep_record "CUDA Toolkit" "nvcc" "CUDA $CUDA_VER" "$(/usr/local/cuda/bin/nvcc --version 2>/dev/null | grep -oE 'release [0-9.]+')" OK
+    CT_DIR=$(mktemp -d /tmp/gpu-homolog-cudatest.XXXXXX)
+    cat > "$CT_DIR/teste.cu" <<'CUEOF'
+#include <cstdio>
+__global__ void k(int *o) { o[threadIdx.x] = threadIdx.x; }
+int main() {
+    int n = 0, ok = 0;
+    cudaError_t e = cudaGetDeviceCount(&n);
+    if (e != cudaSuccess) { printf("cudaGetDeviceCount: erro %d (%s)\n", (int)e, cudaGetErrorString(e)); return 2; }
+    for (int d = 0; d < n; d++) {
+        int *p = 0, h[32] = {0};
+        cudaSetDevice(d);
+        if ((e = cudaMalloc(&p, sizeof(h))) != cudaSuccess) { printf("GPU %d: cudaMalloc: %s\n", d, cudaGetErrorString(e)); continue; }
+        k<<<1, 32>>>(p);
+        e = cudaMemcpy(h, p, sizeof(h), cudaMemcpyDeviceToHost);
+        cudaFree(p);
+        if (e == cudaSuccess && h[31] == 31) ok++; else printf("GPU %d: %s\n", d, cudaGetErrorString(e));
+    }
+    printf("kernel executado em %d de %d GPU(s)\n", ok, n);
+    return ok == n ? 0 : 3;
+}
+CUEOF
+    CT_GENCODE=""
+    for cc in $(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' .' | sort -u); do
+        [[ "$cc" =~ ^[0-9]+$ ]] && CT_GENCODE="$CT_GENCODE -gencode=arch=compute_${cc},code=sm_${cc}"
+    done
+    if CT_OUT=$(cd "$CT_DIR" && timeout 300 /usr/local/cuda/bin/nvcc $CT_GENCODE -o teste teste.cu 2>&1); then
+        dep_record "CUDA Toolkit" "compilacao de kernel para as GPUs" "compila (${CT_GENCODE:- arquitetura padrao})" "ok" OK
+        if CT_OUT=$(timeout 120 "$CT_DIR/teste" 2>&1); then
+            dep_record "CUDA Toolkit" "execucao de kernel nas GPUs" "todas as GPUs" "$(echo "$CT_OUT" | tail -n1)" OK
+        else
+            dep_record "CUDA Toolkit" "execucao de kernel nas GPUs" "todas as GPUs" "$(echo "${CT_OUT:-sem resposta em 120s}" | tr '\n' ' ') (driver, fabric ou GPU; o hardware e avaliado pelo DCGM)" AVISO
+        fi
+    else
+        dep_record "CUDA Toolkit" "compilacao de kernel para as GPUs" "compila (${CT_GENCODE:- arquitetura padrao})" "$(echo "$CT_OUT" | grep -iE "error|fatal" | head -n 2 | tr '\n' ' ')" FALTANDO
+    fi
+    rm -rf "$CT_DIR"
+else
+    dep_record "CUDA Toolkit" "nvcc" "instalado em /usr/local/cuda" "ausente" FALTANDO
+fi
+if dpkg -s libnccl2 &>/dev/null && dpkg -s libnccl-dev &>/dev/null; then
+    NV2=$(dpkg-query -W -f='${Version}' libnccl2 2>/dev/null); NVD=$(dpkg-query -W -f='${Version}' libnccl-dev 2>/dev/null)
+    if [ "$NV2" = "$NVD" ]; then
+        dep_record "NCCL" "libnccl2 e libnccl-dev" "mesma versao" "$NV2" OK
+    else
+        dep_record "NCCL" "libnccl2 e libnccl-dev" "mesma versao" "libnccl2 $NV2, libnccl-dev $NVD" FALTANDO
+    fi
+    if ldconfig -p 2>/dev/null | grep -q "libnccl.so.2"; then
+        dep_record "NCCL" "biblioteca libnccl.so.2" "visivel no ldconfig" "ok" OK
+    else
+        dep_record "NCCL" "biblioteca libnccl.so.2" "visivel no ldconfig" "nao encontrada" FALTANDO
+    fi
+else
+    dep_record "NCCL" "libnccl2 e libnccl-dev" "instalados" "ausentes${CUDA_VER:+ (instalacao falhou)}${CUDA_VER:- (CUDA Toolkit ausente)}" FALTANDO
+fi
+
+# ==============================================================================
 # DCGM 4 (pacote alinhado a versao principal do CUDA do driver; migra do DCGM 3.x)
 # ==============================================================================
+# Pre-requisitos do diagnostico (o NVVS usa a libnuma; o Modulo 2 le o resultado com o jq)
+log "--- Verificacao de dependencias: DCGM (pre-requisitos) ---"
+dep_pkg "DCGM" libnuma1 || true
+# numactl e opcional (o NVVS depende da libnuma1): se faltar, apenas aviso
+dep_cmd "DCGM" numactl numactl || dep_record "DCGM" "comando numactl" "disponivel (opcional)" "ausente: $DEP_LAST_ERR" AVISO
+dep_cmd "DCGM" jq jq || true
 DRIVER_CUDA_MAJOR="${DRIVER_CUDA%%.*}"
 DCGM_PKG="datacenter-gpu-manager-4-cuda${DRIVER_CUDA_MAJOR}"
 log "Etapa: Verificacao de instalacao do DCGM 4 ($DCGM_PKG) - Iniciado"
@@ -509,6 +697,29 @@ if command -v dcgmi &> /dev/null; then
             log "Etapa: Inicializacao do servico DCGM (nvidia-dcgm) - Aviso: Nao foi possivel conectar ao host engine."
         fi
     fi
+fi
+
+# Dependencias de execucao do DCGM
+if command -v dcgmi &> /dev/null; then
+    dep_record "DCGM" "comando dcgmi" "instalado" "$(dcgmi --version 2>/dev/null | grep -oE "[0-9]+\.[0-9]+\.[0-9]+" | head -n1)" OK
+    dep_service "DCGM" nvidia-dcgm AVISO || true
+    DCGM_DISC=$(timeout 60 sudo dcgmi discovery -l 2>&1)
+    DCGM_NGPU=$(echo "$DCGM_DISC" | grep -oE "^[0-9]+ GPUs? found" | grep -oE "^[0-9]+")
+    if [ "${DCGM_NGPU:-0}" -ge "$EXPECTED_GPUS" ]; then
+        dep_record "DCGM" "GPUs no dcgmi discovery" ">= $EXPECTED_GPUS" "$DCGM_NGPU" OK
+    else
+        dep_record "DCGM" "GPUs no dcgmi discovery" ">= $EXPECTED_GPUS" "${DCGM_NGPU:-0} ($(echo "$DCGM_DISC" | tail -n1))" AVISO
+    fi
+    if [ "$IS_NVSWITCH" = true ]; then
+        DCGM_NSW=$(echo "$DCGM_DISC" | grep -oiE "^[0-9]+ NvSwitch(es)? found" | grep -oE "^[0-9]+")
+        if [ "${DCGM_NSW:-0}" -gt 0 ]; then
+            dep_record "DCGM" "NVSwitches no dcgmi discovery" "> 0" "$DCGM_NSW" OK
+        else
+            dep_record "DCGM" "NVSwitches no dcgmi discovery" "> 0" "0 (falta NSCQ/NVSDM: o DCGM nao monitora o NVLink)" AVISO
+        fi
+    fi
+else
+    dep_record "DCGM" "comando dcgmi" "instalado" "ausente (instalacao falhou: ver log)" FALTANDO
 fi
 
 # ==============================================================================
@@ -586,13 +797,27 @@ if command -v docker &> /dev/null && command -v nvidia-ctk &> /dev/null; then
     fi
     if [ "$CONTAINER_GPUS" -ge "$EXPECTED_GPUS" ]; then
         log "Etapa: Validacao de GPUs dentro do container Docker - Finalizado ($CONTAINER_GPUS/$EXPECTED_GPUS GPUs visiveis)"
+        dep_record "Docker" "GPUs visiveis no container" ">= $EXPECTED_GPUS" "$CONTAINER_GPUS" OK
     else
         ERR=$(echo "$CONTAINER_OUT" | tr '\n' ' ' | tail -c 250)
         log "ALERTA CRITICO DE CONTAINER: apenas $CONTAINER_GPUS/$EXPECTED_GPUS GPUs visiveis dentro do Docker. O Modulo 5 (vLLM) vai falhar. Detalhe: $ERR"
+        dep_record "Docker" "GPUs visiveis no container" ">= $EXPECTED_GPUS" "$CONTAINER_GPUS ($ERR)" FALTANDO
     fi
 else
     log "ALERTA CRITICO DE CONTAINER: Docker ou NVIDIA Container Toolkit indisponivel. O Modulo 5 (vLLM) nao podera ser executado."
 fi
+
+# Dependencias de execucao do Docker (as GPUs no container foram verificadas acima)
+log "--- Verificacao de dependencias: Docker ---"
+if dep_cmd "Docker" docker -; then
+    dep_service "Docker" docker || true
+    if sudo docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
+        dep_record "Docker" "runtime nvidia registrado" "registrado" "registrado" OK
+    else
+        dep_record "Docker" "runtime nvidia registrado" "registrado" "ausente" FALTANDO
+    fi
+fi
+dep_cmd "Docker" nvidia-ctk - || true
 
 # Funcao aprimorada de coleta: captura stdout + stderr e nunca deixa "Erro: " vazio
 collect_data() {
