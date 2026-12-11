@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 0: Orquestrador da Homologacao (v10 - perfil da GPU no relatorio, falha de NVLink como INCONCLUSIVO, registro de baseline + etapas decididas pela verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta e configuracao separadas de hardware (INCONCLUSIVO) + eventos do BMC + execucao direto do GitHub + instalacao do driver com reboot + PCIe pelo maximo da GPU + diagnostico de P2P/IOMMU + GPU em falha e consequencias + DCGM em triagem/estresse + linha do tempo)
+# Modulo 0: Orquestrador da Homologacao (v11 - opcao -n (quantidade de GPUs), token fora da linha de comando, correcoes da revisao + perfil da GPU no relatorio, falha de NVLink como INCONCLUSIVO, registro de baseline + etapas decididas pela verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta e configuracao separadas de hardware (INCONCLUSIVO) + eventos do BMC + execucao direto do GitHub + instalacao do driver com reboot + PCIe pelo maximo da GPU + diagnostico de P2P/IOMMU + GPU em falha e consequencias + DCGM em triagem/estresse + linha do tempo)
 # Executa os modulos no fluxo recomendado: inventario, telemetria, DCGM triagem (niveis 1-2), NCCL,
 # vLLM e DCGM estresse (niveis 3-4). Uma falha de teste nao interrompe a bateria; so quando uma GPU
 # entra em falha (travada ou fora do barramento) as etapas seguintes deixam de ser executadas.
@@ -12,8 +12,9 @@
 #
 # Uso direto da nuvem (recomendado dentro de tmux/screen: a bateria completa leva varias horas):
 #   curl -fsSL https://raw.githubusercontent.com/ju-lindo-castro/GPU-Homolog/main/00_homologacao.sh | sudo bash -s -- -t <HF_TOKEN>
+#   (ou, sem o token na linha de comando: sudo HF_TOKEN=<token> ./00_homologacao.sh)
 # Uso local:
-#   ./00_homologacao.sh -t <HF_TOKEN> [-b <branch/tag>]
+#   ./00_homologacao.sh -t <HF_TOKEN> [-b <branch/tag>] [-n <quantidade de GPUs>]
 
 # Todo o script fica dentro deste bloco: o bash le o arquivo inteiro antes de executar,
 # o que torna seguro rodar via "curl ... | sudo bash"
@@ -24,7 +25,7 @@
 # ==============================================================================
 DCGM_LEVEL=4                              # nivel maximo do DCGM (a etapa de estresse roda os niveis acima da triagem)
 DCGM_TRIAGE_LEVEL=2                       # niveis 1..N rodam no inicio, como triagem rapida, antes do NCCL e do vLLM
-EXPECTED_GPUS=8
+EXPECTED_GPUS=8                           # padrao; a opcao -n muda (repassada aos modulos em HOMOLOG_GPUS)
 EXPECTED_PCIE_GEN=5                       # usado so se o driver nao informar a geracao maxima de cada GPU
 MAX_GPU_TEMP_C=90                         # temperatura maxima aceitavel da GPU no burn-in
 LOAD_UTIL_PCT=50                          # amostras com uso >= este valor contam como "sob carga"
@@ -36,24 +37,37 @@ REPO_RAW="${GPU_HOMOLOG_RAW:-https://raw.githubusercontent.com/ju-lindo-castro/G
 REPO_REF="main"
 MODULES="lib_dependencias.sh perfis_gpu.conf 01_inventario.sh 02_dcgm_diag_completo.sh 03_nccl_test.sh 04_telemetria.sh 05_vllm_benchmark.sh"
 
-usage() { echo "Uso: 00_homologacao.sh -t <HF_TOKEN> [-b <branch/tag>]"; exit 1; }
+usage() {
+    echo "Uso: 00_homologacao.sh [-t <HF_TOKEN>] [-b <branch/tag>] [-n <quantidade de GPUs>]"
+    echo "  -t  token do Hugging Face. Alternativa que nao expoe o token no ps: variavel HF_TOKEN (sudo HF_TOKEN=<token> ...)"
+    echo "  -b  branch ou tag do GitHub de onde os modulos sao baixados (padrao: main)"
+    echo "  -n  quantidade de GPUs esperada no servidor (padrao: 8)"
+    exit 1
+}
 
-HF_TOKEN_ARG=""
-while getopts ":t:b:h" opt; do
+HF_TOKEN_ARG="${HF_TOKEN:-}"
+while getopts ":t:b:n:h" opt; do
     case "$opt" in
         t) HF_TOKEN_ARG="$OPTARG" ;;
         b) REPO_REF="$OPTARG" ;;
+        n) [[ "$OPTARG" =~ ^[1-9][0-9]*$ ]] || { echo "ERRO: -n precisa ser um numero inteiro positivo."; usage; }
+           EXPECTED_GPUS="$OPTARG" ;;
         *) usage ;;
     esac
 done
 if [ -z "$HF_TOKEN_ARG" ]; then
-    echo "ERRO: o token do Hugging Face e obrigatorio (-t)."
+    echo "ERRO: o token do Hugging Face e obrigatorio (-t <token> ou variavel HF_TOKEN)."
     usage
 fi
+export HOMOLOG_GPUS="$EXPECTED_GPUS"
 
 # Roda como root do comeco ao fim (sem depender do cache do sudo durante horas)
 if [ "$EUID" -ne 0 ]; then
     if [ -f "$0" ]; then
+        # O token e o repositorio vao pelo ambiente (o sudo descarta as variaveis do usuario)
+        if [ -n "${HF_TOKEN:-}${GPU_HOMOLOG_RAW:-}" ]; then
+            exec sudo --preserve-env=HF_TOKEN,GPU_HOMOLOG_RAW "$0" "$@"
+        fi
         exec sudo "$0" "$@"
     fi
     echo "ERRO: execute como root. Exemplo: curl -fsSL $REPO_RAW/$REPO_REF/00_homologacao.sh | sudo bash -s -- -t <HF_TOKEN>"
@@ -121,7 +135,7 @@ fi
 # shellcheck source=lib_dependencias.sh
 . "$SCRIPT_DIR/lib_dependencias.sh"
 
-declare -A ST_STATUS ST_DUR ST_DESC ST_T0 ST_T1
+declare -A ST_STATUS ST_DUR ST_DESC ST_T0 ST_T1 ST_NOTA
 STAGES=()
 MOTIVOS=()
 AVISOS=()
@@ -168,7 +182,16 @@ skip_config_stage() {
     local id="$1" desc="$2" motivo="$3"
     STAGES+=("$id"); ST_DESC[$id]="$desc"; ST_STATUS[$id]="NAO EXECUTADO"; ST_DUR[$id]=0
     PENDENCIAS+=("$desc: $motivo")
+    ST_NOTA[$id]="$motivo"
     log "ETAPA $id: $desc - NAO EXECUTADA ($motivo)"
+}
+
+# Motivo de uma etapa NAO EXECUTADO, para o relatorio (configuracao ou GPU em falha)
+nao_exec_motivo() {
+    local id="$1"
+    if [ -n "${ST_NOTA[$id]:-}" ]; then echo "${ST_NOTA[$id]}"
+    elif [ "$GPU_FAILED" = true ] && [ -n "$FAIL_STAGE" ]; then echo "GPU em falha desde a etapa $FAIL_STAGE (${ST_DESC[$FAIL_STAGE]})"
+    else echo "ver as pendencias no inicio do relatorio"; fi
 }
 
 # Verifica a saude das GPUs depois de uma etapa (Modulo 2 --health). Retorna 1 se uma GPU entrou em falha.
@@ -226,7 +249,7 @@ stop_telemetry() {
         TELEMETRY_ON=false
     fi
 }
-trap 'log "Orquestrador interrompido pelo usuario."; stop_telemetry; chown -R "$REAL_USER": "$BASE_DIR" 2>/dev/null; exit 130' INT TERM
+trap 'log "Orquestrador interrompido (sinal de interrupcao, termino ou queda da sessao)."; stop_telemetry; chown -R "$REAL_USER": "$BASE_DIR" 2>/dev/null; exit 130' INT TERM HUP
 
 log "--- Homologacao iniciada em $HOST ---"
 
@@ -318,11 +341,18 @@ fi
 VLLM_MODEL=$(grep -m1 -oE '^VLLM_MODEL="[^"]+"' "$SCRIPT_DIR/05_vllm_benchmark.sh" 2>/dev/null | cut -d'"' -f2)
 VLLM_PRE=""
 if [ -n "$VLLM_MODEL" ]; then
-    HF_CODE=$(curl -s -o /dev/null -w '%{http_code}' -I -L --max-time 30 -H "Authorization: Bearer $HF_TOKEN_ARG" \
+    # O cabecalho com o token vai por arquivo (-H @arquivo), para nao aparecer no ps
+    HF_HDR=$(mktemp); chmod 600 "$HF_HDR"
+    printf 'Authorization: Bearer %s\n' "$HF_TOKEN_ARG" > "$HF_HDR"
+    HF_CODE=$(curl -s -o /dev/null -w '%{http_code}' -I -L --max-time 30 -H @"$HF_HDR" \
         "https://huggingface.co/$VLLM_MODEL/resolve/main/config.json" 2>/dev/null)
+    rm -f "$HF_HDR"
     case "$HF_CODE" in
         200) log "Token do Hugging Face: acesso ao modelo $VLLM_MODEL confirmado."
              dep_record "vLLM" "acesso do token ao modelo $VLLM_MODEL" "HTTP 200" "HTTP 200" OK ;;
+        404) VLLM_PRE="o modelo $VLLM_MODEL nao foi encontrado no Hugging Face (HTTP 404: nome errado ou modelo renomeado)."
+             dep_record "vLLM" "acesso do token ao modelo $VLLM_MODEL" "HTTP 200" "HTTP 404 (modelo nao encontrado)" FALTANDO
+             log "ATENCAO: $VLLM_PRE O benchmark vLLM nao sera executado." ;;
         401|403) VLLM_PRE="o token do Hugging Face nao tem acesso ao modelo $VLLM_MODEL (HTTP $HF_CODE). Solicite acesso ao modelo na conta do token ou use outro token."
                  dep_record "vLLM" "acesso do token ao modelo $VLLM_MODEL" "HTTP 200" "HTTP $HF_CODE (sem acesso)" FALTANDO
                  log "ATENCAO: $VLLM_PRE O benchmark vLLM nao sera executado." ;;
@@ -392,10 +422,14 @@ else
     case "$RC" in
         0) ST_STATUS[4]="APROVADO" ;;
         3) ST_STATUS[4]="REPROVADO"
-           while IFS= read -r a; do MOTIVOS+=("NCCL: ${a#  - }"); done < <(grep "^  - " "${NCCL_SUM:-/dev/null}") ;;
+           N_MOT=${#MOTIVOS[@]}
+           while IFS= read -r a; do MOTIVOS+=("NCCL: ${a#  - }"); done < <(grep "^  - " "${NCCL_SUM:-/dev/null}")
+           # Reserva: o veredito final depende de MOTIVOS
+           [ "${#MOTIVOS[@]}" -eq "$N_MOT" ] && MOTIVOS+=("NCCL: teste reprovado (codigo 3) sem motivo no resumo; ver $BASE_DIR/logs/03_nccl_log_de_execucao.txt.") ;;
         *) NCCL_CFG=$(dep_faltando "$NCCL_DEP_RE")
            if [ -n "$NCCL_CFG" ]; then
                ST_STATUS[4]="NAO EXECUTADO"   # dependencia falhou durante a etapa (ex.: compilacao do nccl-tests)
+               ST_NOTA[4]="dependencia faltando: $NCCL_CFG"
            else
                ST_STATUS[4]="FALHOU"; NCCL_ERR="NCCL: erro de execucao (codigo $RC); teste incompleto."
            fi ;;
@@ -432,7 +466,7 @@ else
         ST_STATUS[5]="APROVADO"
     else
         VLLM_CFG=$(dep_faltando "$VLLM_DEP_RE")
-        if [ -n "$VLLM_CFG" ]; then ST_STATUS[5]="NAO EXECUTADO"; else ST_STATUS[5]="FALHOU"; fi
+        if [ -n "$VLLM_CFG" ]; then ST_STATUS[5]="NAO EXECUTADO"; ST_NOTA[5]="dependencia faltando: $VLLM_CFG"; else ST_STATUS[5]="FALHOU"; fi
     fi
     if post_stage_health 5 "vLLM" && [ "$RC" -ne 0 ]; then
         if [ -n "$VLLM_CFG" ]; then
@@ -463,13 +497,23 @@ fi
 # ==============================================================================
 # Etapa 7: Telemetria (fim) e analise do burn-in
 # ==============================================================================
-if [ "$TELEMETRY_ON" = true ]; then
+# Roda sempre: sem a telemetria, o burn-in nao e avaliado, mas o log do kernel (Xid, GPU caida) ainda e analisado
+TEL_TABLE=""
+if true; then
     STAGES+=(7); ST_DESC[7]="Telemetria (fim) e analise do burn-in"
+    [ "${ST_STATUS[2]:-}" = "OK" ] || ST_DESC[7]="Analise do log do kernel (telemetria nao iniciou)"
     log "=================================================="
     log "ETAPA 7: ${ST_DESC[7]}"
     ST_T0[7]=$(date +%s)
     stop_telemetry
     ST_STATUS[7]="APROVADO"
+    if [ "${ST_STATUS[2]:-}" != "OK" ]; then
+        # Sem o coletor: copia do buffer do kernel desde o boot, no mesmo formato (dmesg -T)
+        TEL_KLOG="$BASE_DIR/stress/04_kernel_fim_${TS}.log"
+        mkdir -p "$BASE_DIR/stress"
+        timeout 60 dmesg -T 2>/dev/null | grep -iE "NVRM|Xid|PCIe Bus Error|GPU has fallen off the bus|AER:" > "$TEL_KLOG"
+    fi
+if [ "${ST_STATUS[2]:-}" = "OK" ]; then
 
     # Uma linha por GPU: gpu tmax tmem n_amostras n_term n_hwslow n_brake n_swpower gen_max_carga n_carga ecc_max
     TEL_TABLE=$(awk -F', *' -v load="$LOAD_UTIL_PCT" '
@@ -480,7 +524,8 @@ if [ "$TELEMETRY_ON" = true ]; then
         function num(x) { return (x ~ /^[0-9]+(\.[0-9]+)?$/) }
         NR == 1 { for (i = 1; i <= NF; i++) col[$i] = i; next }
         {
-            g = $col["index"]; if (g == "") next
+            g = $col["index"]
+            if (g !~ /^[0-9]+$/) next   # linhas de erro do nvidia-smi (ex.: GPU caida: "Unable to determine the device handle...")
             seen[g] = 1; n[g]++
             if (("temperature.gpu" in col) && num($col["temperature.gpu"])) { v = $col["temperature.gpu"] + 0; if (!(g in tmax) || v > tmax[g]) tmax[g] = v }
             if (("temperature.memory" in col) && num($col["temperature.memory"])) { v = $col["temperature.memory"] + 0; if (!(g in tmem) || v > tmem[g]) tmem[g] = v }
@@ -488,8 +533,9 @@ if [ "$TELEMETRY_ON" = true ]; then
                 r = hex2dec($col["clocks_event_reasons.active"])
                 if (r > 0) {
                     if (bit(r, 32) || bit(r, 64)) term[g]++      # SW/HW Thermal Slowdown
-                    if (bit(r, 8))  hws[g]++                      # HW Slowdown
+                    # O Power Brake (0x80) e um caso do HW Slowdown (0x08): cada amostra conta uma vez so
                     if (bit(r, 128)) brk[g]++                     # HW Power Brake
+                    else if (bit(r, 8)) hws[g]++                  # HW Slowdown (sem Power Brake)
                     if (bit(r, 4))  swp[g]++                      # SW Power Cap (normal sob carga plena)
                 }
             }
@@ -541,6 +587,7 @@ if [ "$TELEMETRY_ON" = true ]; then
     if [ -n "$TEL_TABLE" ] && [ "$TEL_GPUS" -lt "$EXPECTED_GPUS" ]; then
         ST_STATUS[7]="REPROVADO"; MOTIVOS+=("Telemetria: apenas $TEL_GPUS de $EXPECTED_GPUS GPUs apareceram nas amostras.")
     fi
+fi   # fim da analise do burn-in (so com a telemetria)
 
     # Log do kernel (o coletor le o buffer desde o boot: inclui eventos anteriores aos testes)
     XID_SUMMARY=$(grep -v '\[telemetria\]' "$TEL_KLOG" 2>/dev/null | grep -oE "Xid \([^)]*\): [0-9]+" | awk '{print $NF}' | sort -n | uniq -c | awk '{printf "Xid %s (%sx)  ", $2, $1}')
@@ -620,7 +667,8 @@ if [ "$TELEMETRY_ON" = true ]; then
         | sed -E 's/^\[([^]]+)\].*/\1/' | while read -r t; do date -d "$t" +%s 2>/dev/null; done)
     NSMI_HANGS=$(printf '%s' "$HANG_ROWS" | grep -c . )
     if [ "${NSMI_HANGS:-0}" -gt 0 ]; then
-        FAIL_T0="${ST_T0[$FAIL_STAGE]:-${FAIL_EPOCH:-}}"
+        FAIL_T0="${FAIL_EPOCH:-}"
+        [ -n "$FAIL_STAGE" ] && FAIL_T0="${ST_T0[$FAIL_STAGE]:-$FAIL_T0}"
         H_BEFORE=0; H_AFTER=0; H_FIRST_BEFORE=""; H_FIRST_AFTER=""
         while read -r e; do
             [ -z "$e" ] && continue
@@ -776,7 +824,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
     echo "------------------------------------------------------------------"
     echo "HARDWARE (Modulo 1)"
     echo "------------------------------------------------------------------"
-    grep -E "PERFIL DA GPU|AVISO DE PERFIL|GPUs esperadas:|GPU [0-9]+ \(.*\): (OK|FALHA|ERRO)|Validacao de GPUs dentro do container|NVLink: |ALERTA NVLINK|Potencia: |Memoria por GPU: |IOMMU: |AVISO DE PLATAFORMA|STATUS DO HARDWARE|ALERTA CRITICO" "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] /  /'
+    grep -E "^\[[^]]*\] (PERFIL DA GPU|AVISO DE PERFIL)|GPUs esperadas:|GPU [0-9]+ \(.*\): (OK|FALHA|ERRO)|Validacao de GPUs dentro do container Docker - (Finalizado|Erro)|NVLink: (OK|nenhuma|pontes)|ALERTA NVLINK|Potencia: |Memoria por GPU: |IOMMU: |AVISO DE PLATAFORMA|STATUS DO HARDWARE|ALERTA CRITICO" "$INV_LOG" 2>/dev/null | sed -E 's/^\[[^]]*\] /  /'
     echo ""
     for dsec in 3 6; do
         [ -n "${ST_DESC[$dsec]:-}" ] || continue
@@ -787,7 +835,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
         if [ -n "$dlog" ]; then
             grep -E "\[FAIL\]|\[WARN |Motivacao:|REPROVADO|DIAGNOSTICO FINAL|concluido com sucesso|concluidos com sucesso|FALHA CRITICA|GPU EM FALHA" "$dlog" | sed -E 's/^\[[^]]*\] /  /'
         elif [ "${ST_STATUS[$dsec]}" = "NAO EXECUTADO" ]; then
-            echo "  (nao executado: GPU em falha desde a etapa $FAIL_STAGE)"
+            echo "  (nao executado: $(nao_exec_motivo "$dsec"))"
         else
             echo "  (log do diagnostico nao encontrado)"
         fi
@@ -797,19 +845,22 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
     echo "NCCL (Modulo 3)"
     echo "------------------------------------------------------------------"
     if [ -n "$NCCL_SUM" ]; then grep -v "^=====" "$NCCL_SUM" | sed 's/^/  /'
-    elif [ "${ST_STATUS[4]}" = "NAO EXECUTADO" ]; then echo "  (nao executado: GPU em falha desde a etapa $FAIL_STAGE)"
+    elif [ "${ST_STATUS[4]}" = "NAO EXECUTADO" ]; then echo "  (nao executado: $(nao_exec_motivo 4))"
     else echo "  (resumo do NCCL nao encontrado)"; fi
     echo ""
     echo "------------------------------------------------------------------"
     echo "INFERENCIA vLLM (Modulo 5) - throughput apenas registrado"
     echo "------------------------------------------------------------------"
-    if [ "${ST_STATUS[5]}" = "NAO EXECUTADO" ]; then echo "  (nao executado: GPU em falha desde a etapa $FAIL_STAGE)"
+    if [ "${ST_STATUS[5]}" = "NAO EXECUTADO" ]; then echo "  (nao executado: $(nao_exec_motivo 5))"
     else echo "  ${VLLM_TPUT:-(throughput nao encontrado)}"; fi
     echo ""
     echo "------------------------------------------------------------------"
     echo "TELEMETRIA DO BURN-IN (Modulo 4) - limite: ${MAX_GPU_TEMP_C} C"
     echo "------------------------------------------------------------------"
-    if [ -n "${TEL_TABLE:-}" ]; then
+    if [ -z "${TEL_TABLE:-}" ] && [ "${ST_STATUS[2]:-}" != "OK" ]; then
+        echo "  (telemetria nao iniciou: burn-in nao avaliado; log do kernel analisado em ${TEL_KLOG:-?})"
+        echo "  Eventos Xid no log do kernel (desde o boot): ${XID_SUMMARY:-nenhum}"
+    elif [ -n "${TEL_TABLE:-}" ]; then
         printf "  %-4s %-9s %-9s %-9s %-11s %-11s %-12s %-9s\n" "GPU" "Temp max" "Mem max" "Amostras" "Thr.termico" "HW slow/brk" "PCIe (carga)" "ECC n/c"
         while read -r g tmax tmem ns nterm nhws nbrk nswp genmax nload eccmax; do
             [ "$tmax" = "NA" ] && tmax="N/A" || tmax="${tmax}C"
@@ -863,7 +914,7 @@ NCCL_P2PBW=$(awk '/^Rodada 1/ {f = 1} f && /Banda \(busbw\) da maior mensagem/ {
 VLLM_TOKS=$(echo "$VLLM_TPUT" | grep -oE "[0-9.]+ total tokens/s" | awk '{print $1}')
 {
     echo "data,host,serial,perfil,gpus,driver,cuda,nccl,resultado,nccl_busbw_sem_p2p_gbps,nccl_busbw_p2p_nvlink_gbps,vllm_tokens_s,vllm_imagem"
-    echo "$(date -d "@$END_EPOCH" '+%Y-%m-%d %H:%M:%S'),$HOST,${SYS_SERIAL:-?},$PERFIL_ID,\"${GPU_MODELS:-?}\",${DRIVER_VER:-?},${CUDA_VER:-?},${NCCL_VER:-?},$VERDICT,${NCCL_NOP2P:-},${NCCL_P2PBW:-},${VLLM_TOKS:-},${VLLM_IMG%% |*}"
+    echo "$(date -d "@$END_EPOCH" '+%Y-%m-%d %H:%M:%S'),$HOST,${SYS_SERIAL:-?},$PERFIL_ID,\"${GPU_MODELS:-?}\",${DRIVER_VER:-?},${CUDA_VER:-?},${NCCL_VER:-?},$VERDICT,${NCCL_NOP2P:-},${NCCL_P2PBW:-},${VLLM_TOKS:-},\"${VLLM_IMG%% |*}\""
 } > "$BASELINE"
 log "Registro para baseline: $BASELINE"
 

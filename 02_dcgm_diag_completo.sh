@@ -6,7 +6,7 @@
 # Codigos de saida: 0 = aprovado | 1 = erro de software/utilitario | 2 = GPU caiu do barramento ou travou/pendente de reset (reboot obrigatorio) | 3 = hardware reprovado no diagnostico
 
 # Quantidade de GPUs que o servidor deve ter (padrao da homologacao)
-EXPECTED_GPUS=8
+EXPECTED_GPUS="${HOMOLOG_GPUS:-8}"   # o orquestrador repassa a opcao -n
 # Tempo maximo (s) de cada consulta ao nvidia-smi na verificacao de saude: sem resposta = GPU travada ou driver travado
 HEALTH_SMI_TIMEOUT=60
 

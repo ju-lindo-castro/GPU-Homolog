@@ -7,7 +7,7 @@ BASE_DIR="$HOME/homologacao"
 mkdir -p "$BASE_DIR"/{inventario,dcgm,stress,benchmark,logs}
 
 # Quantidade de GPUs que o servidor deve ter (padrao da homologacao)
-EXPECTED_GPUS=8
+EXPECTED_GPUS="${HOMOLOG_GPUS:-8}"   # o orquestrador repassa a opcao -n
 
 LOG_FILE="$BASE_DIR/01_inventario_log_de_execucao.txt"
 > "$LOG_FILE"

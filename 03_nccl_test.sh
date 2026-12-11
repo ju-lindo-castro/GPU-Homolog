@@ -153,6 +153,9 @@ NVLINK_FALHA=""
 TRANSPORTE=""
 log "Perfil da GPU: ${PERFIL_ID:-generico} | NVLink: ${PERFIL_NVLINK:-nao informado} | rodada com NVLink oficial: $NVLINK_OFICIAL"
 
+# Quantidade de GPUs do teste (o orquestrador repassa a opcao -n em HOMOLOG_GPUS)
+NGPUS="${HOMOLOG_GPUS:-8}"
+
 NCCL_OUT_P2P="$BASE_DIR/benchmark/nccl_allreduce_p2p.txt"
 NCCL_OUT="$BASE_DIR/benchmark/nccl_allreduce_nop2p.txt"
 NCCL_SUMMARY="$BASE_DIR/benchmark/nccl_resumo.txt"
@@ -186,12 +189,12 @@ P2P_RC=0
 if [ "$NVLINK_OFICIAL" = true ]; then
     log "Rodada 1/2: all_reduce_perf com P2P/NVLink habilitado (oficial para o NVLink neste servidor; falha = INCONCLUSIVO; timeout ${P2P_TIMEOUT}s)..."
     # NCCL_DEBUG=INFO registra o transporte usado (P2P/NVLS = NVLink); as linhas INFO ficam so no arquivo
-    env -u NCCL_P2P_DISABLE NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,GRAPH timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8 > "$NCCL_OUT_P2P" 2>&1 || P2P_RC=$?
+    env -u NCCL_P2P_DISABLE NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=INIT,GRAPH timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g "$NGPUS" > "$NCCL_OUT_P2P" 2>&1 || P2P_RC=$?
     grep -v " NCCL INFO " "$NCCL_OUT_P2P" || true
     TRANSPORTE=$( { grep -oE "via (P2P/[A-Za-z]+|NVLS|SHM|NET/[A-Za-z0-9_]+)" "$NCCL_OUT_P2P" || true; } | sed 's/^via //' | sort | uniq -c | awk '{ printf "%s%s (%s)", (n++ ? ", " : ""), $2, $1 }')
 else
     log "Rodada 1/2: all_reduce_perf com P2P habilitado (diagnostico, timeout ${P2P_TIMEOUT}s)..."
-    env -u NCCL_P2P_DISABLE timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8 2>&1 | tee "$NCCL_OUT_P2P" || P2P_RC=$?
+    env -u NCCL_P2P_DISABLE timeout -k 30 "$P2P_TIMEOUT" ./build/all_reduce_perf -b 8 -e 4G -f 2 -g "$NGPUS" 2>&1 | tee "$NCCL_OUT_P2P" || P2P_RC=$?
 fi
 
 P2P_BUSBW="N/A"
@@ -229,7 +232,7 @@ log "Rodada 1/2 (P2P habilitado): $P2P_STATUS | busbw da maior mensagem: $P2P_BU
 # Rodada 2/2: P2P desabilitado (criterio oficial de aprovacao)
 # ==============================================================================
 log "Rodada 2/2: all_reduce_perf com P2P desabilitado (criterio oficial)..."
-if NCCL_P2P_DISABLE=1 ./build/all_reduce_perf -b 8 -e 4G -f 2 -g 8 | tee "$NCCL_OUT"; then
+if NCCL_P2P_DISABLE=1 ./build/all_reduce_perf -b 8 -e 4G -f 2 -g "$NGPUS" | tee "$NCCL_OUT"; then
     log "Rodada 2/2 executada ate o fim."
 else
     log "ERRO: Falha na execucao do all_reduce_perf (P2P desabilitado)."
@@ -263,7 +266,7 @@ if [ "${#MOTIVOS[@]}" -eq 0 ]; then RESULT="APROVADO"; else RESULT="REPROVADO"; 
     echo "=================================================="
     echo "RESUMO DO TESTE NCCL (all_reduce_perf)"
     echo "Host: $(hostname) | Data: $(date)"
-    echo "GPUs: 8 | nccl-tests: commit $NCCL_TESTS_COMMIT (referencia: ${NCCL_TESTS_REF:-ramo principal})"
+    echo "GPUs: $NGPUS | nccl-tests: commit $NCCL_TESTS_COMMIT (referencia: ${NCCL_TESTS_REF:-ramo principal})"
     if [ "$NVLINK_OFICIAL" = true ]; then
         echo "Rodada 1 - P2P/NVLink habilitado (oficial para o NVLink; falha = INCONCLUSIVO, nao reprova):"
         echo "  Perfil da GPU: ${PERFIL_ID:-generico}"

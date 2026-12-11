@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 5: Benchmark de Inferencia (vLLM Llama-3.3-70B) - v12 (verificacao de dependencias: Docker, runtime NVIDIA, espaco em disco, Docker Hub e Hugging Face + modo --dependencias + pipefail + deteccao de falha + imagem vLLM fixa + dataset explicito + permissoes do cache HF + modelo configuravel)
+# Modulo 5: Benchmark de Inferencia (vLLM Llama-3.3-70B) - v13 (quantidade de GPUs configuravel (HOMOLOG_GPUS), memoria minima das GPUs, token fora da linha de comando + verificacao de dependencias: Docker, runtime NVIDIA, espaco em disco, Docker Hub e Hugging Face + modo --dependencias + pipefail + deteccao de falha + imagem vLLM fixa + dataset explicito + permissoes do cache HF + modelo configuravel)
 
 # Uso: ./05_vllm_benchmark.sh                  executa o benchmark (token em HF_TOKEN ou digitado)
 #      ./05_vllm_benchmark.sh --dependencias    apenas verifica (e corrige, se possivel) as dependencias; codigo 0 = prontas
@@ -30,6 +30,13 @@ VLLM_MODEL="meta-llama/Llama-3.3-70B-Instruct"
 # Espaco livre minimo (GB): cache do Hugging Face (o modelo de 70B em BF16 ocupa ~140 GB) e Docker (imagem do vLLM).
 # O que ja estiver baixado e descontado. Configuravel por variavel de ambiente.
 VLLM_MIN_HF_GB="${VLLM_MIN_HF_GB:-200}"
+# Memoria somada das GPUs usadas: o modelo de 70B em BF16 ocupa ~140 GB, mais o cache KV
+VLLM_MIN_VRAM_GB="${VLLM_MIN_VRAM_GB:-160}"
+# Tensor parallel: a quantidade de GPUs (o orquestrador repassa a opcao -n em HOMOLOG_GPUS), limitada
+# a potencia de 2 que divide as 8 cabecas KV do Llama 3.3 70B (1, 2, 4 ou 8)
+NGPUS="${HOMOLOG_GPUS:-8}"
+VLLM_TP=1
+for t in 2 4 8; do [ "$NGPUS" -ge "$t" ] && VLLM_TP=$t; done
 VLLM_MIN_DOCKER_GB="${VLLM_MIN_DOCKER_GB:-30}"
 DATASET="$BASE_DIR/benchmark/ShareGPT_V3_unfiltered_cleaned_split.json"
 HF_CACHE="$HOME/.cache/huggingface"
@@ -50,6 +57,15 @@ check_deps() {
         fi
     else
         ok=1
+    fi
+    # Memoria das GPUs usadas pelo tensor parallel: abaixo do minimo o modelo nao carrega (configuracao, nao defeito)
+    vram_gb=$(timeout 30 nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits 2>/dev/null | head -n "$VLLM_TP" | awk '{s += $1} END {printf "%d", s / 1024}')
+    if [ "${vram_gb:-0}" -ge "$VLLM_MIN_VRAM_GB" ]; then
+        dep_record "vLLM" "memoria das GPUs (tensor parallel $VLLM_TP)" ">= $VLLM_MIN_VRAM_GB GB" "$vram_gb GB" OK
+    elif [ -n "$vram_gb" ] && [ "$vram_gb" -gt 0 ]; then
+        dep_record "vLLM" "memoria das GPUs (tensor parallel $VLLM_TP)" ">= $VLLM_MIN_VRAM_GB GB" "$vram_gb GB (insuficiente para $VLLM_MODEL)" FALTANDO; ok=1
+    else
+        dep_record "vLLM" "memoria das GPUs (tensor parallel $VLLM_TP)" ">= $VLLM_MIN_VRAM_GB GB" "nao foi possivel ler (nvidia-smi)" AVISO
     fi
     # Cache do Hugging Face: desconta o que do modelo ja estiver baixado
     model_gb=$(du -sBG "$HF_CACHE/hub/models--${VLLM_MODEL//\//--}" 2>/dev/null | cut -f1 | tr -dc '0-9' || true)
@@ -104,7 +120,12 @@ trap 'sudo chown -R "$(id -u):$(id -g)" "$HF_CACHE" 2>/dev/null || true' EXIT
 echo "Executando o container oficial do vLLM com acesso a todas as GPUs..." | tee -a "$FULL_LOG"
 
 # Fix: O espaco falso (NBSP) e a quebra de linha mal formatada foram corrigidos no comando docker run.
-if sudo docker run --rm --gpus all --ipc=host     --entrypoint /bin/bash     -v "$HF_CACHE":/root/.cache/huggingface     -v "$BASE_DIR/benchmark":/workspace     -w /workspace     -e HF_TOKEN="$HF_TOKEN"     -e NCCL_P2P_DISABLE=1     "$VLLM_IMAGE"     -c "vllm bench throughput --backend vllm --model $VLLM_MODEL --tensor-parallel-size 8 --dataset-name sharegpt --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json --num-prompts 1000" 2>&1 | tee -a "$FULL_LOG"; then
+# O token vai para o container por arquivo (--env-file), para nao aparecer no ps nem no comando do docker
+TOKEN_ENV=$(mktemp); chmod 600 "$TOKEN_ENV"
+printf 'HF_TOKEN=%s\n' "$HF_TOKEN" > "$TOKEN_ENV"
+trap 'rm -f "$TOKEN_ENV"; sudo chown -R "$(id -u):$(id -g)" "$HF_CACHE" 2>/dev/null || true' EXIT
+log "vLLM: tensor parallel = $VLLM_TP (GPUs esperadas: $NGPUS)"
+if sudo docker run --rm --gpus all --ipc=host     --entrypoint /bin/bash     -v "$HF_CACHE":/root/.cache/huggingface     -v "$BASE_DIR/benchmark":/workspace     -w /workspace     --env-file "$TOKEN_ENV"     -e NCCL_P2P_DISABLE=1     "$VLLM_IMAGE"     -c "vllm bench throughput --backend vllm --model $VLLM_MODEL --tensor-parallel-size $VLLM_TP --dataset-name sharegpt --dataset-path ShareGPT_V3_unfiltered_cleaned_split.json --num-prompts 1000" 2>&1 | tee -a "$FULL_LOG"; then
     echo "Benchmark de Inferencia concluido!" | tee -a "$FULL_LOG"
 else
     echo "ERRO: O benchmark vLLM falhou. Verifique o log completo: $FULL_LOG" | tee -a "$FULL_LOG"

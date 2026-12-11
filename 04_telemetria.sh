@@ -103,7 +103,7 @@ cmd_start() {
     dep_cmd "Telemetria" setsid util-linux >/dev/null || deps_ok=1
     dep_cmd "Telemetria" nohup coreutils >/dev/null || deps_ok=1
     dep_cmd "Telemetria" timeout coreutils >/dev/null || deps_ok=1
-    dep_check "Telemetria" "leitura do log do kernel (dmesg)" "permitida" AVISO timeout 10 dmesg -T >/dev/null || true
+    dep_check "Telemetria" "leitura do log do kernel (dmesg)" "permitida" AVISO timeout 10 sh -c 'dmesg -T > /dev/null && echo ok' >/dev/null || true
     if [ "$deps_ok" -ne 0 ]; then
         echo "ERRO: DEPENDENCIA FALTANDO: $(dep_faltando "Telemetria")"
         exit 1

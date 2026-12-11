@@ -30,7 +30,7 @@ Todo o restante (driver NVIDIA, Fabric Manager, CUDA Toolkit, NCCL, DCGM 4, Dock
 ## Início rápido (copiar e colar)
 
 > O repositório precisa estar **público** para o download funcionar sem autenticação.
-> A bateria completa leva várias horas: abra uma sessão `tmux` antes, para que a execução continue mesmo se a conexão SSH cair.
+> A bateria completa leva várias horas: abra uma sessão `tmux` antes, para que a execução continue mesmo se a conexão SSH cair. Sem o tmux, a queda da conexão encerra a homologação (o orquestrador para a telemetria antes de sair).
 
 **1. Abra uma sessão tmux:**
 
@@ -71,6 +71,10 @@ curl -fsSL https://raw.githubusercontent.com/ju-lindo-castro/GPU-Homolog/main/00
 
 **Uma versão específica** (branch ou tag), em vez da `main`: troque `main` pelo nome da versão nas URLs acima. No modo direto, use também `-b <versao>` no final do comando.
 
+**Servidor com quantidade de GPUs diferente de 8:** acrescente `-n <quantidade>` (ex.: `-n 4`). O valor é repassado a todos os módulos: auditoria de hardware, DCGM, NCCL (`-g`) e vLLM (tensor parallel).
+
+**Sem o token na linha de comando** (com `-t`, ele fica visível no `ps` enquanto a homologação roda): passe o token pela variável `HF_TOKEN`, por exemplo `sudo HF_TOKEN=<token> ./00_homologacao.sh`. O orquestrador também envia o token ao Hugging Face e ao container do vLLM por arquivo temporário, fora da linha de comando.
+
 </details>
 
 ---
@@ -84,7 +88,7 @@ curl -fsSL https://raw.githubusercontent.com/ju-lindo-castro/GPU-Homolog/main/00
 | `02_dcgm_diag_completo.sh` | 2 · DCGM | Diagnóstico oficial NVIDIA (níveis 1 a 4), com avaliação de FAIL/WARN |
 | `03_nccl_test.sh` | 3 · NCCL | Banda e integridade da comunicação entre GPUs, com e sem P2P |
 | `04_telemetria.sh` | 4 · Telemetria | Coleta em background de temperatura, energia, clocks, PCIe, ECC e log do kernel |
-| `05_vllm_benchmark.sh` | 5 · vLLM | Benchmark de inferência com Llama 3.3 70B (TP=8) |
+| `05_vllm_benchmark.sh` | 5 · vLLM | Benchmark de inferência com Llama 3.3 70B (tensor parallel = quantidade de GPUs, até 8) |
 | `lib_dependencias.sh` | Biblioteca | Verificação de dependências e detecção do perfil da GPU, usada por todos os módulos (não é executada diretamente) |
 | `perfis_gpu.conf` | Perfis | Requisitos de cada modelo de GPU (veja [Perfis de GPU](#perfis-de-gpu)) |
 
@@ -110,7 +114,7 @@ O orquestrador roda como root do começo ao fim. Uma falha de teste não interro
 4. Teste NCCL (Módulo 3)
 5. Benchmark vLLM (Módulo 5)
 6. DCGM estresse, níveis 3 e 4 (Módulo 2): os níveis longos, que mais costumam derrubar GPUs instáveis
-7. Fim da telemetria e análise do burn-in
+7. Fim da telemetria e análise do burn-in. Se a telemetria não tiver iniciado, o burn-in não é avaliado, mas o log do kernel (Xid, GPU caída do barramento) é analisado assim mesmo
 
 NCCL e vLLM rodam antes do estresse longo para que a banda e o throughput sejam medidos com as GPUs saudáveis. Depois do NCCL e do vLLM, o orquestrador verifica a saúde das GPUs com `02_dcgm_diag_completo.sh --health`.
 
@@ -273,7 +277,7 @@ Para referências de desempenho (banda do NCCL e throughput do vLLM) não há va
 - Instala o **DCGM 4** (`datacenter-gpu-manager-4-cuda<major>`), migrando automaticamente do DCGM 3.x.
 - Instala o **Docker** e o **NVIDIA Container Toolkit** (versão fixa `1.20.2-1`) e confirma que um container enxerga as 8 GPUs.
 - Coleta o inventário: `nvidia-smi -q`, topologia, PCIe, CPU, memória, discos, `lspci`, IPMI SEL e versões de software.
-- Audita a quantidade de GPUs (`EXPECTED_GPUS=8`), o link PCIe de cada GPU (geração máxima suportada pela própria GPU, largura x16) e o estado de *Recovery Action*.
+- Audita a quantidade de GPUs (8 por padrão, ou o valor de `-n`), o link PCIe de cada GPU (geração máxima suportada pela própria GPU, largura x16) e o estado de *Recovery Action*.
 - Registra o modo do IOMMU e a linha de comando do kernel. Avisa quando o IOMMU está em modo de tradução, porque isso pode fazer o P2P entre GPUs falhar ou corromper dados (veja [Solução de problemas](#solução-de-problemas)). Em servidores com NVSwitch, o aviso cita o impacto no GPUDirect RDMA, porque nesses servidores o P2P entre GPUs passa pelo NVLink.
 
 ### Módulo 2 — Diagnóstico DCGM
@@ -316,7 +320,8 @@ Para referências de desempenho (banda do NCCL e throughput do vLLM) não há va
 
 ### Módulo 5 — Benchmark de inferência vLLM
 
-- Executa `vllm bench throughput` com o Llama 3.3 70B Instruct, TP=8 e 1.000 prompts do dataset ShareGPT.
+- Executa `vllm bench throughput` com o Llama 3.3 70B Instruct e 1.000 prompts do dataset ShareGPT. O tensor parallel é a quantidade de GPUs, limitada a 1, 2, 4 ou 8 (divisores das 8 cabeças KV do modelo).
+- Exige memória somada das GPUs usadas de pelo menos `VLLM_MIN_VRAM_GB` (160 GB): abaixo disso o modelo não carrega, e a etapa fica NÃO EXECUTADO (configuração), não REPROVADO.
 - Usa a imagem fixa `vllm/vllm-openai:v0.34.0`, para que os resultados sejam comparáveis entre homologações. A imagem e o digest ficam registrados no resumo.
 - Antes de rodar, verifica Docker, runtime NVIDIA, espaço em disco (`VLLM_MIN_HF_GB` no cache do Hugging Face e `VLLM_MIN_DOCKER_GB` no Docker) e acesso ao Docker Hub e ao Hugging Face. Dependência faltando = código `1` com a mensagem `DEPENDENCIA FALTANDO`, que o orquestrador trata como NÃO EXECUTADO.
 - O token é lido da variável `HF_TOKEN`; o orquestrador a preenche a partir do `-t`. O modelo fica na constante `VLLM_MODEL`; o orquestrador verifica no início se o token tem acesso a ele.
@@ -418,7 +423,7 @@ Constantes no início de cada script:
 
 | Constante | Arquivo | Padrão | Descrição |
 |---|---|---|---|
-| `EXPECTED_GPUS` | 00, 01, 02 | `8` | Quantidade de GPUs esperada |
+| `EXPECTED_GPUS` | 00 (opção `-n`), repassado a 01, 02, 03 e 05 em `HOMOLOG_GPUS` | `8` | Quantidade de GPUs esperada |
 | `DCGM_LEVEL` / `DCGM_TRIAGE_LEVEL` | 00 | `4` / `2` | Nível máximo do DCGM e último nível da triagem. Os níveis acima da triagem rodam na etapa de estresse, depois do vLLM; com `DCGM_LEVEL` igual ou menor que a triagem, não há etapa de estresse. |
 | `HEALTH_SMI_TIMEOUT` | 02 | `60` | Tempo máximo, em segundos, de cada consulta ao `nvidia-smi` na verificação de saúde |
 | `EXPECTED_PCIE_GEN` / `EXPECTED_PCIE_WIDTH` | 01 (`GEN` também em 00) | `5` / `16` | Largura PCIe esperada. A geração esperada vem do máximo informado pela própria GPU; `EXPECTED_PCIE_GEN` só é usado se o driver não informar esse máximo. |
@@ -438,6 +443,7 @@ Constantes no início de cada script:
 | `FM_WAIT_MAX` | 01 | `600` | Tempo máximo, em segundos, esperando o Fabric Manager concluir o treinamento do NVLink |
 | `APT_LOCK_WAIT` | 01 | `600` | Tempo máximo, em segundos, esperando uma instalação em andamento liberar o apt |
 | `MIN_ROOT_FREE_GB` | 01 | `25` | Espaço livre na raiz abaixo do qual a instalação de pacotes gera aviso |
+| `VLLM_MIN_VRAM_GB` | 05 (variável de ambiente) | `160` | Memória somada mínima, em GB, das GPUs usadas pelo vLLM |
 | `VLLM_MIN_HF_GB` / `VLLM_MIN_DOCKER_GB` | 05 (variável de ambiente) | `200` / `30` | Espaço livre mínimo, em GB, no cache do Hugging Face e no Docker. Ex.: `sudo VLLM_MIN_HF_GB=160 ./00_homologacao.sh -t <HF_TOKEN>` |
 | `DEP_URL_TIMEOUT` | lib (variável de ambiente) | `15` | Tempo máximo, em segundos, de cada teste de acesso a um endereço |
 
