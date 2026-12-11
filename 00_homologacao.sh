@@ -234,6 +234,10 @@ eval_dcgm() {
            if [ -n "$diag" ]; then
                ST_STATUS[$id]="NAO EXECUTADO"
                PENDENCIAS+=("$name: plataforma nao pronta, hardware nao avaliado ($diag).")
+           elif diag=$(grep -m1 -oE "HARDWARE NAO AVALIADO NO NIVEL [0-9]+: .*" "$dlog" 2>/dev/null) && [ -n "$diag" ]; then
+               # Nivel que nao terminou no prazo (GPUs saudaveis) ou sem nenhum teste aprovado
+               ST_STATUS[$id]="NAO EXECUTADO"
+               PENDENCIAS+=("$name: $diag")
            elif diag=$(dep_faltando "DCGM") && [ -n "$diag" ]; then
                ST_STATUS[$id]="NAO EXECUTADO"
                PENDENCIAS+=("$name: dependencia faltando, hardware nao avaliado ($diag).")
@@ -833,7 +837,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
         echo "DIAGNOSTICO ${ST_DESC[$dsec]} (Modulo 2)"
         echo "------------------------------------------------------------------"
         if [ -n "$dlog" ]; then
-            grep -E "\[FAIL\]|\[WARN |Motivacao:|REPROVADO|DIAGNOSTICO FINAL|concluido com sucesso|concluidos com sucesso|FALHA CRITICA|GPU EM FALHA" "$dlog" | sed -E 's/^\[[^]]*\] /  /'
+            grep -E "\[FAIL\]|\[WARN |Motivacao:|REPROVADO|DIAGNOSTICO FINAL|concluido com sucesso|concluidos com sucesso|FALHA CRITICA|GPU EM FALHA|Testes pulados|HARDWARE NAO AVALIADO|DCGM NAO TERMINOU|Outras [0-9]+ falha" "$dlog" | sed -E 's/^\[[^]]*\] /  /'
         elif [ "${ST_STATUS[$dsec]}" = "NAO EXECUTADO" ]; then
             echo "  (nao executado: $(nao_exec_motivo "$dsec"))"
         else

@@ -229,6 +229,31 @@ dep_ldd() {
     return 1
 }
 
+# run_bounded <segundos> <comando...>: executa com prazo e PARA DE ESPERAR ao fim dele.
+# Diferente do "timeout", funciona mesmo quando o processo fica preso dentro do driver (estado D, imune
+# ao SIGKILL), o que acontece com o nvidia-smi quando uma GPU cai: o processo preso e abandonado.
+# Saida e codigo de retorno iguais aos do comando; 124 quando o prazo estoura.
+run_bounded() {
+    local secs="$1" d pid t=0 rc
+    shift
+    d=$(mktemp -d 2>/dev/null) || { timeout "$secs" "$@"; return $?; }
+    ( "$@" > "$d/out" 2> "$d/err"; echo $? > "$d/rc" ) 2>/dev/null &
+    pid=$!
+    while [ ! -s "$d/rc" ]; do
+        if [ "$t" -ge $((secs * 5)) ]; then
+            pkill -9 -P "$pid" 2>/dev/null; kill -9 "$pid" 2>/dev/null
+            cat "$d/out" 2>/dev/null; cat "$d/err" >&2 2>/dev/null
+            rm -rf "$d"
+            return 124
+        fi
+        sleep 0.2; t=$((t + 1))
+    done
+    wait "$pid" 2>/dev/null
+    cat "$d/out"; cat "$d/err" >&2
+    rc=$(cat "$d/rc"); rm -rf "$d"
+    return "${rc:-1}"
+}
+
 # dep_check <componente> <dependencia> <esperado> <status-se-falhar> <comando...>
 # Verificacao generica: executa o comando; sucesso = OK, a saida (1a linha) vai para "encontrado".
 dep_check() {
@@ -309,7 +334,7 @@ perfil_detectar() {
     pcis=$(lspci -nn -d 10de: 2>/dev/null | grep -E "\[(0300|0302)\]" | grep -oE "\[10de:[0-9a-fA-F]{4}\]" | tr -d '[]' | cut -d: -f2 | tr 'A-F' 'a-f' | sort -u || true)
     nomes=""
     if command -v nvidia-smi >/dev/null 2>&1; then
-        nomes=$(timeout 30 nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u || true)
+        nomes=$(run_bounded 30 nvidia-smi --query-gpu=name --format=csv,noheader 2>/dev/null | sed 's/^ *//; s/ *$//' | grep -v '^$' | sort -u || true)
     fi
     PERFIL_PCI_ENCONTRADO=$(echo "$pcis" | tr '\n' ' ' | sed 's/ $//')
     PERFIL_NOME_ENCONTRADO=$(echo "$nomes" | paste -sd ';' -)

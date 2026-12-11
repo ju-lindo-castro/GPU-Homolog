@@ -39,7 +39,7 @@ DEP_LOG_DIR="$ERR_DIR"   # logs do apt da biblioteca de dependencias
 NVSMI_TIMEOUT="${NVSMI_TIMEOUT:-60}"      # cada chamada do nvidia-smi
 COLLECT_TIMEOUT="${COLLECT_TIMEOUT:-120}" # cada coleta do inventario (inclui o SEL do BMC)
 CONTAINER_TIMEOUT=300                     # teste de GPUs no container (pode incluir o download da imagem)
-nvsmi() { timeout "$NVSMI_TIMEOUT" nvidia-smi "$@"; }
+nvsmi() { run_bounded "$NVSMI_TIMEOUT" nvidia-smi "$@"; }   # para de esperar mesmo com o nvidia-smi preso no driver
 
 # Espaco livre minimo na raiz para os pacotes (CUDA Toolkit, DCGM, Docker): abaixo disso, so aviso
 MIN_ROOT_FREE_GB=25
@@ -260,14 +260,14 @@ request_reboot() {
 
 log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Iniciado"
 PCI_NV=$(lspci -d 10de: -nn 2>/dev/null | grep -cE "\[(0300|0302)\]" || true)
-if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+if command -v nvidia-smi &> /dev/null && nvsmi -L &> /dev/null; then
     log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Finalizado (driver $(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1))"
     sudo rm -f "$DRIVER_LOAD_MARKER"
 elif command -v nvidia-smi &> /dev/null && dpkg -s nvidia-open &> /dev/null && [ ! -e /proc/driver/nvidia/version ]; then
     # Driver instalado, mas o modulo do kernel nao esta carregado: tenta carregar antes de pedir reboot
     log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Aviso: driver instalado, mas o modulo do kernel nao esta carregado. Tentando carregar (modprobe nvidia)..."
     MODPROBE_ERR=$(sudo modprobe nvidia 2>&1)
-    if [ -e /proc/driver/nvidia/version ] && timeout 30 nvidia-smi -L &> /dev/null; then
+    if [ -e /proc/driver/nvidia/version ] && nvsmi -L &> /dev/null; then
         log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Finalizado (modulo carregado com modprobe, sem reboot)"
         sudo rm -f "$DRIVER_LOAD_MARKER"
     else
@@ -328,7 +328,7 @@ else
 fi
 
 # Dependencias de execucao do driver
-if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+if command -v nvidia-smi &> /dev/null && nvsmi -L &> /dev/null; then
     dep_record "Driver NVIDIA" "modulo do kernel nvidia" "carregado" "$(v=$(grep -oE "Kernel Module[^0-9]*[0-9.]+" /proc/driver/nvidia/version 2>/dev/null | head -n1); echo "${v:-carregado}")" OK
     dep_record "Driver NVIDIA" "nvidia-smi" "responde" "$(nvsmi -L 2>/dev/null | grep -c "^GPU") GPU(s), driver $(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)" OK
 elif command -v nvidia-smi &> /dev/null; then
@@ -351,7 +351,7 @@ if [ "$PERFIL_ID" = "misto" ]; then
     log "NAO EXECUTADO: $PERFIL_ALERTA. A homologacao avalia um unico modelo de GPU por servidor."
     exit 1
 fi
-if [ -n "$PERFIL_DRIVER_MIN" ] && command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+if [ -n "$PERFIL_DRIVER_MIN" ] && command -v nvidia-smi &> /dev/null && nvsmi -L &> /dev/null; then
     DRV_NOW=$(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
     if dep_version_ge "$DRV_NOW" "$PERFIL_DRIVER_MIN"; then
         dep_record "Driver NVIDIA" "versao minima do perfil $PERFIL_ID" ">= $PERFIL_DRIVER_MIN" "$DRV_NOW" OK
@@ -386,7 +386,7 @@ IS_NVSWITCH=false
 
 # Uma linha "Estado|Status" por GPU, lida da secao Fabric do nvidia-smi -q
 fabric_states() {
-    timeout 60 nvidia-smi -q 2>/dev/null | awk '
+    nvsmi -q 2>/dev/null | awk '
         /^    Fabric *$/ { f = 1; next }
         f && /^        State/  { s = $0; sub(/.*: */, "", s) }
         f && /^        Status/ { t = $0; sub(/.*: */, "", t); print s "|" t; f = 0 }'
@@ -407,12 +407,17 @@ repo_version_for() {
 }
 repo_has() { apt-cache show "$1" &>/dev/null; }
 
-if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null \
+if command -v nvidia-smi &> /dev/null && nvsmi -L &> /dev/null \
     && fabric_states | grep -qv "^N/A|"; then
     IS_NVSWITCH=true
 fi
-# O hardware detectado prevalece sobre o perfil; a divergencia e registrada
-if [ "$PERFIL_NVSWITCH" = "sim" ] && [ "$IS_NVSWITCH" = false ] && command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+# O hardware detectado prevalece sobre o perfil; a divergencia e registrada.
+# Com o "nvidia-smi -q" sem resposta, o estado de Fabric nao pode ser lido: nao conclui que falta NVSwitch.
+NVSMI_Q_OK=true
+command -v nvidia-smi &> /dev/null && { nvsmi -q > /dev/null 2>&1 || NVSMI_Q_OK=false; }
+if [ "$NVSMI_Q_OK" = false ]; then
+    log "AVISO DE PLATAFORMA: nvidia-smi -q sem resposta em ${NVSMI_TIMEOUT}s; estado de Fabric (NVSwitch) nao verificado. Possivel GPU travada (ver auditoria e diagnostico DCGM)."
+elif [ "$PERFIL_NVSWITCH" = "sim" ] && [ "$IS_NVSWITCH" = false ] && command -v nvidia-smi &> /dev/null && nvsmi -L &> /dev/null; then
     log "ALERTA NVLINK: o perfil $PERFIL_ID exige NVSwitch, mas o driver nao informa estado de Fabric nas GPUs (NVSwitch nao detectado). NVLink e Fabric Manager nao podem ser avaliados."
 elif [ "$PERFIL_NVSWITCH" = "nao" ] && [ "$IS_NVSWITCH" = true ]; then
     log "AVISO DE PERFIL: o driver informa NVSwitch (estado de Fabric), mas o perfil $PERFIL_ID nao preve NVSwitch; seguindo o hardware detectado."
@@ -1032,11 +1037,11 @@ done < <(nvsmi --query-gpu="$PCIE_FIELDS" --format=csv,noheader,nounits 2>/dev/n
 # ==============================================================================
 # Requisitos do perfil: NVLink, MIG e limite de potencia
 # ==============================================================================
-if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
+if command -v nvidia-smi &> /dev/null && nvsmi -L &> /dev/null; then
     # NVLink: links ativos por GPU (nvidia-smi nvlink -s)
     if [ "$PERFIL_NVLINK" = "nvswitch" ] || [ "$PERFIL_NVLINK" = "ponte-opcional" ] || [ "$IS_NVSWITCH" = true ]; then
         log "--- Verificacao do NVLink (perfil: ${PERFIL_NVLINK:-nao informado}) ---"
-        timeout 60 nvidia-smi nvlink -s > "$BASE_DIR/inventario/nvlink.txt" 2>&1
+        nvsmi nvlink -s > "$BASE_DIR/inventario/nvlink.txt" 2>&1
         # "GPU ativos inativos" por GPU
         NVL_TABLE=$(awk '/^GPU [0-9]+:/ { g = $2; sub(/:$/, "", g); a[g] += 0; i[g] += 0; next }
             g != "" && /Link [0-9]+:/ { if ($0 ~ /[Ii]nactive|N\/A/) i[g]++; else if ($0 ~ /GB\/s/) a[g]++ }
@@ -1065,11 +1070,11 @@ if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; 
     MIG_ON=$(nvsmi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
     if [ -n "$MIG_ON" ]; then
         log "Etapa: MIG - habilitado nas GPUs $MIG_ON; desativando..."
-        sudo timeout "$NVSMI_TIMEOUT" nvidia-smi -mig 0 &>$ERR_DIR/err_mig.log || true
+        run_bounded "$NVSMI_TIMEOUT" sudo nvidia-smi -mig 0 &>$ERR_DIR/err_mig.log || true
         MIG_ON=$(nvsmi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
         if [ -n "$MIG_ON" ]; then
             # No Hopper/Blackwell a mudanca so vale apos reset da GPU (servidor dedicado: reset permitido)
-            for g in $MIG_ON; do sudo timeout 120 nvidia-smi -r -i "$g" &>>$ERR_DIR/err_mig.log || true; done
+            for g in $MIG_ON; do run_bounded 120 sudo nvidia-smi -r -i "$g" &>>$ERR_DIR/err_mig.log || true; done
         fi
         MIG_ON=$(nvsmi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
         if [ -n "$MIG_ON" ]; then

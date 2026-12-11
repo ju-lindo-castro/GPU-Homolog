@@ -290,7 +290,9 @@ Para referências de desempenho (banda do NCCL e throughput do vLLM) não há va
 ./02_dcgm_diag_completo.sh --health                 # só verifica a saúde das GPUs
 ```
 
-- Executa os níveis pedidos em sequência. Os níveis 3 e 4 geram estresse intenso e podem levar horas.
+- Executa os níveis pedidos em sequência. Os níveis 3 e 4 geram estresse intenso e podem levar horas. Os níveis do DCGM são cumulativos (o nível 4 inclui os testes do 3): a escada 3 → 4 é intencional, para saber em que nível uma GPU instável cai.
+- Cada nível tem um limite de tempo (`DCGM_TIMEOUT_L1` a `DCGM_TIMEOUT_L4`: 20 min, 1 h, 3 h e 6 h). Se estourar, a verificação de saúde decide: GPU em falha = código `2`; GPUs saudáveis (NVVS travado) = `HARDWARE NAO AVALIADO NO NIVEL N` e código `1`, que o orquestrador trata como NÃO EXECUTADO (INCONCLUSIVO).
+- Testes pulados pelo DCGM (`Skip` / `Not Run`) são listados no log e no relatório. Um nível sem nenhum teste aprovado e sem falhas também é `HARDWARE NAO AVALIADO` (código `1`), em vez de "concluído com sucesso".
 - Antes e depois de cada nível, verifica a saúde das GPUs: contagem no PCIe e no driver, *Recovery Action* e Xid crítico no `dmesg`. Se uma GPU travar, informa qual (índice, PCI e serial) e encerra com código 2. Cada consulta ao `nvidia-smi` nessa verificação tem limite de 60 segundos (`HEALTH_SMI_TIMEOUT`): sem resposta, conta como GPU ou driver travado.
 - `--health` faz só essa verificação, sem rodar o DCGM, e sai com `0` (saudável) ou `2` (GPU em falha). O orquestrador a usa entre as etapas; o log fica em `dcgm/health_<data>.log`.
 - Lê o JSON de cada nível e lista cada falha ou aviso com o teste, a GPU e a motivação. Avisos benignos são registrados e o teste continua. Para tratar um novo aviso como benigno, adicione o padrão na função `classify_warning`.
@@ -443,6 +445,8 @@ Constantes no início de cada script:
 | `VLLM_IMAGE` | 05 | `vllm/vllm-openai:v0.34.0` | Imagem do vLLM |
 | `VLLM_MODEL` | 05 | `meta-llama/Llama-3.3-70B-Instruct` | Modelo do benchmark (restrito: a conta do token precisa ter acesso) |
 | `FM_WAIT_MAX` | 01 | `600` | Tempo máximo, em segundos, esperando o Fabric Manager concluir o treinamento do NVLink |
+| `DCGM_TIMEOUT_L1` … `DCGM_TIMEOUT_L4` | 02 (variável de ambiente) | `1200` / `3600` / `10800` / `21600` | Tempo máximo, em segundos, de cada nível do DCGM |
+| `HEALTH_SMI_TIMEOUT` | 02 (variável de ambiente) | `60` | Tempo máximo das consultas do `nvidia-smi` na verificação de saúde |
 | `NVSMI_TIMEOUT` / `COLLECT_TIMEOUT` | 01 (variável de ambiente) | `60` / `120` | Tempo máximo, em segundos, de cada chamada do `nvidia-smi` e de cada coleta do inventário (inclui o SEL do BMC). Evita que uma GPU travada pare a homologação |
 | `APT_LOCK_WAIT` | 01 | `600` | Tempo máximo, em segundos, esperando uma instalação em andamento liberar o apt |
 | `MIN_ROOT_FREE_GB` | 01 | `25` | Espaço livre na raiz abaixo do qual a instalação de pacotes gera aviso |

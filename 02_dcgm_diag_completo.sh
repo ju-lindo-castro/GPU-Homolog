@@ -1,5 +1,5 @@
 #!/bin/bash
-# Modulo 2: Diagnostico DCGM Completo (v15 - avisos benignos por perfil de GPU + verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta (Fabric Manager) separada de hardware + Gatekeeper de Saude PCIe/Hardware + Execucao como root + Avaliacao do JSON FAIL/WARN + deteccao de driver ausente + identificacao da GPU em falha + intervalo de niveis + modo --health)
+# Modulo 2: Diagnostico DCGM Completo (v16 - limite de tempo por nivel, testes pulados registrados, Xid 79 sem depender das ultimas linhas do dmesg, nvidia-smi preso no driver + avisos benignos por perfil de GPU + verificacao de dependencias (lib_dependencias.sh) + plataforma nao pronta (Fabric Manager) separada de hardware + Gatekeeper de Saude PCIe/Hardware + Execucao como root + Avaliacao do JSON FAIL/WARN + deteccao de driver ausente + identificacao da GPU em falha + intervalo de niveis + modo --health)
 # Uso: ./02_dcgm_diag_completo.sh [NIVEL_MAXIMO]          niveis 1 ate NIVEL_MAXIMO (padrao: 4). Ex.: ./02_dcgm_diag_completo.sh 2
 #      ./02_dcgm_diag_completo.sh <NIVEL_MIN> <NIVEL_MAX>  intervalo de niveis. Ex.: ./02_dcgm_diag_completo.sh 3 4
 #      ./02_dcgm_diag_completo.sh --health                 apenas verifica a saude das GPUs (sem rodar o DCGM)
@@ -8,7 +8,7 @@
 # Quantidade de GPUs que o servidor deve ter (padrao da homologacao)
 EXPECTED_GPUS="${HOMOLOG_GPUS:-8}"   # o orquestrador repassa a opcao -n
 # Tempo maximo (s) de cada consulta ao nvidia-smi na verificacao de saude: sem resposta = GPU travada ou driver travado
-HEALTH_SMI_TIMEOUT=60
+HEALTH_SMI_TIMEOUT="${HEALTH_SMI_TIMEOUT:-60}"
 
 usage() {
     echo "Uso: $0 [NIVEL_MAXIMO] | <NIVEL_MIN> <NIVEL_MAX> | --health   (niveis de 1 a 4)"
@@ -40,7 +40,8 @@ BASE_DIR="$REAL_HOME/homologacao"
 
 mkdir -p "$BASE_DIR/dcgm"
 # Devolve a posse dos arquivos gerados ao usuario em qualquer saida do script
-trap 'chown -R "$REAL_USER": "$BASE_DIR" 2>/dev/null' EXIT
+# (so o que este modulo escreve: a pasta dcgm e o registro de dependencias)
+trap 'chown -R "$REAL_USER": "$BASE_DIR/dcgm" 2>/dev/null; chown "$REAL_USER": "$BASE_DIR/inventario/dependencias.txt" 2>/dev/null' EXIT
 
 # O modo --health grava em um log proprio, para nao se misturar aos logs do diagnostico
 if [ "$MODE" = "health" ]; then
@@ -87,7 +88,7 @@ check_gpu_health() {
     # 2. Consulta lista de GPUs ativas no driver
     local smi_list
     local smi_rc=0
-    smi_list=$(timeout -k 10 "$HEALTH_SMI_TIMEOUT" nvidia-smi -L 2>&1) || smi_rc=$?
+    smi_list=$(run_bounded "$HEALTH_SMI_TIMEOUT" nvidia-smi -L 2>&1) || smi_rc=$?
 
     local active_count
     active_count=$(echo "$smi_list" | grep -cE "^GPU [0-9]+:" || true)
@@ -140,7 +141,7 @@ check_gpu_health() {
 
     # 3. Verifica se o driver sinalizou necessidade de Reboot (GPU Recovery Action)
     local smi_q q_rc=0 recovery_status
-    smi_q=$(timeout -k 10 "$HEALTH_SMI_TIMEOUT" nvidia-smi -q 2>/dev/null) || q_rc=$?
+    smi_q=$(run_bounded "$HEALTH_SMI_TIMEOUT" nvidia-smi -q 2>/dev/null) || q_rc=$?
     if [ "$q_rc" -eq 124 ] || [ "$q_rc" -eq 137 ]; then
         log "======================================================================"
         log "FALHA CRITICA: NVIDIA-SMI SEM RESPOSTA ($fase)!"
@@ -170,11 +171,15 @@ check_gpu_health() {
 
     # 4. Verifica erros fatais recentes no Kernel (Xid 79 = fallen off the bus, PCIe Bus Error)
     local kernel_fatal
-    kernel_fatal=$(dmesg -T 2>/dev/null | grep -iE "GPU has fallen off the bus|NVRM: Xid.*: (48|61|62|63|64|79|94|95|119|120)|PCIe Bus Error.*severity=Uncorrected" | tail -n 5 || true)
-    if [ -n "$kernel_fatal" ]; then
+    local kmsg fallen
+    kmsg=$(run_bounded 30 dmesg -T 2>/dev/null || true)
+    kernel_fatal=$(echo "$kmsg" | grep -iE "GPU has fallen off the bus|NVRM: Xid.*: (48|61|62|63|64|79|94|95|119|120)|PCIe Bus Error.*severity=Uncorrected" | tail -n 5 || true)
+    # A queda da GPU e procurada em todo o log: uma enxurrada de erros PCIe depois dela tiraria a linha das ultimas 5
+    fallen=$(echo "$kmsg" | grep -iE "GPU has fallen off the bus|NVRM: Xid.*: 79," | tail -n 2 || true)
+    if [ -n "$kernel_fatal" ] || [ -n "$fallen" ]; then
         log "AVISO CRITICO DE KERNEL ($fase): Eventos graves detectados no dmesg:"
-        echo "$kernel_fatal" | tee -a "$FULL_LOG"
-        if echo "$kernel_fatal" | grep -qiE "fallen off the bus|Xid.*: 79"; then
+        printf '%s\n%s\n' "$fallen" "$kernel_fatal" | grep -v '^$' | awk '!v[$0]++' | tee -a "$FULL_LOG"
+        if [ -n "$fallen" ]; then
             log "ACAO OBRIGATORIA: GPU caiu do barramento (Xid 79). Reinicie o servidor antes de continuar."
             GPU_FAIL_DESC="GPU caiu do barramento PCIe (Xid 79)"
             return 1
@@ -246,9 +251,13 @@ classify_warning() {
 # Retorna 1 se o arquivo estiver vazio ou nao for um JSON valido.
 evaluate_dcgm_json() {
     local json="$1" lines test gpu status msg cls tipo motivo
-    DIAG_FAILS=0; DIAG_MALIGN=0; DIAG_BENIGN=0; DIAG_PLATFORM=0; DIAG_PLATFORM_MSG=""
+    DIAG_FAILS=0; DIAG_MALIGN=0; DIAG_BENIGN=0; DIAG_PLATFORM=0; DIAG_PLATFORM_MSG=""; DIAG_PASS=0; DIAG_SKIP_LIST=""
     [ -s "$json" ] || return 1
     lines=$(jq -r "$JQ_PROG" "$json" 2>/dev/null) || return 1
+    # Testes aprovados e pulados (Skip / Not Run): um nivel sem nenhum aprovado nao avaliou o hardware
+    DIAG_PASS=$(jq '[ .. | objects | select(has("name") and has("results")) | .results[]? | select((.status // "") | test("^pass"; "i")) ] | length' "$json" 2>/dev/null || echo 0)
+    DIAG_SKIP_LIST=$(jq -r '[ .. | objects | select(has("name") and has("results")) ] | .[] | .name as $t | .results[]?
+        | select((.status // "") | test("^(skip|not ?run)"; "i")) | "\($t)"' "$json" 2>/dev/null | sort | uniq -c | awk '{printf "%s%s (%s GPU/entidade)", (n++ ? ", " : ""), $2, $1}')
     while IFS=$'\t' read -r test gpu status msg; do
         [ -z "$test" ] && continue
         if [ "$status" = "FAIL" ]; then
@@ -322,7 +331,8 @@ fi
 # Auto-Fix 3: Inicializacao limpa e validada do servico DCGM
 log "Reiniciando servico nvidia-dcgm..."
 sudo systemctl stop nvidia-dcgm &>/dev/null || true
-sudo pkill -9 -f "nv-hostengine|dcgmi|nvvs" 2>/dev/null || true
+sudo pkill -9 -x nv-hostengine 2>/dev/null || true   # nomes exatos: "-f" casaria com a linha de comando do proprio sudo
+sudo pkill -9 -x nvvs 2>/dev/null || true
 sudo rm -rf /tmp/dcgm* /var/run/dcgm* 2>/dev/null || true
 sudo systemctl start nvidia-dcgm
 
@@ -346,6 +356,12 @@ if [ "$MOTOR_ONLINE" = false ]; then
     exit 1
 fi
 
+# Limite de tempo por nivel (segundos): bem acima da duracao normal; um NVVS travado nao para a homologacao
+DCGM_TIMEOUT_L1="${DCGM_TIMEOUT_L1:-1200}"     # 20 min
+DCGM_TIMEOUT_L2="${DCGM_TIMEOUT_L2:-3600}"     # 1 h
+DCGM_TIMEOUT_L3="${DCGM_TIMEOUT_L3:-10800}"    # 3 h
+DCGM_TIMEOUT_L4="${DCGM_TIMEOUT_L4:-21600}"    # 6 h
+
 # Execucao dos niveis solicitados
 TOTAL_BENIGN=0
 for LEVEL in $(seq "$MIN_LEVEL" "$MAX_LEVEL"); do
@@ -359,17 +375,42 @@ for LEVEL in $(seq "$MIN_LEVEL" "$MAX_LEVEL"); do
     OUTPUT_FILE="$BASE_DIR/dcgm/diag-level${LEVEL}_$(date +%Y%m%d_%H%M%S).json"
 
     DIAG_RC=0
-    sudo dcgmi diag -r "$LEVEL" --json > "$OUTPUT_FILE" 2>>"$FULL_LOG" || DIAG_RC=$?
+    LEVEL_TIMEOUT_VAR="DCGM_TIMEOUT_L$LEVEL"; LEVEL_TIMEOUT="${!LEVEL_TIMEOUT_VAR:-21600}"
+    sudo timeout -k 60 "$LEVEL_TIMEOUT" dcgmi diag -r "$LEVEL" --json > "$OUTPUT_FILE" 2>>"$FULL_LOG" || DIAG_RC=$?
+
+    # 0. Nivel que nao terminou no prazo: a saude das GPUs decide entre GPU em falha e NVVS travado
+    if [ "$DIAG_RC" -eq 124 ] || [ "$DIAG_RC" -eq 137 ]; then
+        log "=================================================="
+        log "DCGM NAO TERMINOU O NIVEL $LEVEL NO PRAZO DE ${LEVEL_TIMEOUT}s (limite DCGM_TIMEOUT_L$LEVEL)."
+        sudo pkill -9 -x nvvs 2>/dev/null || true
+        if ! check_gpu_health "Pos-Timeout Nivel $LEVEL"; then
+            log "DIAGNOSTICO FINAL: O Nivel $LEVEL nao terminou no prazo e deixou GPU(s) em falha: ${GPU_FAIL_DESC:-estado de GPU degradado}."
+            exit 2
+        fi
+        log "HARDWARE NAO AVALIADO NO NIVEL $LEVEL: o diagnostico nao terminou em ${LEVEL_TIMEOUT}s e as GPUs continuam saudaveis (NVVS travado)."
+        log "DIAGNOSTICO FINAL: Nivel $LEVEL nao terminou no prazo; hardware nao avaliado neste nivel."
+        exit 1
+    fi
 
     # 1. Avalia o conteudo do JSON (o codigo de saida sozinho nao distingue hardware de software)
     JSON_OK=false
     if evaluate_dcgm_json "$OUTPUT_FILE"; then
         JSON_OK=true
         TOTAL_BENIGN=$((TOTAL_BENIGN + DIAG_BENIGN))
+        [ -n "$DIAG_SKIP_LIST" ] && log "Testes pulados no Nivel $LEVEL (Skip/Not Run): $DIAG_SKIP_LIST"
         if [ "$DIAG_PLATFORM" -gt 0 ]; then
             log "=================================================="
+            if [ "$DIAG_FAILS" -gt "$DIAG_PLATFORM" ]; then
+                log "Outras $((DIAG_FAILS - DIAG_PLATFORM)) falha(s) no mesmo nivel (listadas acima); com a plataforma nao pronta, podem ser consequencia dela."
+            fi
             log "PLATAFORMA NAO PRONTA NO NIVEL $LEVEL: $DIAG_PLATFORM falha(s) causadas pelo ambiente, nao pelo hardware. Motivo: $DIAG_PLATFORM_MSG"
             log "DIAGNOSTICO FINAL: Plataforma nao pronta (Fabric Manager ou CUDA nao inicializado); o hardware nao foi avaliado. Execute o Modulo 1 (instala e ativa o Fabric Manager) e repita o diagnostico."
+            exit 1
+        fi
+        if [ "$DIAG_FAILS" -eq 0 ] && [ "$DIAG_MALIGN" -eq 0 ] && [ "${DIAG_PASS:-0}" -eq 0 ]; then
+            log "=================================================="
+            log "HARDWARE NAO AVALIADO NO NIVEL $LEVEL: nenhum teste aprovado no resultado do DCGM${DIAG_SKIP_LIST:+ (pulados: $DIAG_SKIP_LIST)}."
+            log "DIAGNOSTICO FINAL: Nivel $LEVEL sem nenhum teste executado com sucesso; hardware nao avaliado neste nivel."
             exit 1
         fi
         if [ "$DIAG_FAILS" -gt 0 ] || [ "$DIAG_MALIGN" -gt 0 ]; then
@@ -394,7 +435,7 @@ for LEVEL in $(seq "$MIN_LEVEL" "$MAX_LEVEL"); do
             exit 2
         fi
         log "DIAGNOSTICO FINAL: As GPUs continuam visiveis no barramento. A falha foi interna do utilitario DCGM/NVVS."
-        sudo pkill -9 -f "dcgmi diag|nvvs" 2>/dev/null || true
+        sudo pkill -9 -x nvvs 2>/dev/null || true
         exit 1
     fi
 
