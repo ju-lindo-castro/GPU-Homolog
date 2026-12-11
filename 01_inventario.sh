@@ -1,10 +1,17 @@
 #!/bin/bash
-# Modulo 1: Inventario e Preparacao do Ambiente (v17 - Perfil da GPU (perfis_gpu.conf): driver/CUDA minimos, NVSwitch, PCIe, NVLink, MIG e potencia por modelo + Verificacao de dependencias de cada componente (lib_dependencias.sh), Driver NVIDIA automatico, Fabric Manager (NVSwitch), reparo do sistema de pacotes, DCGM 4, CUDA/NCCL alinhados ao driver, Docker/NVIDIA Container Toolkit, Auditoria PCIe e de GPUs)
+# Modulo 1: Inventario e Preparacao do Ambiente (v18 - timeouts em nvidia-smi/ipmitool/docker, sem loop de reboot quando o modulo do driver nao carrega, auditoria completa, correcoes da revisao + Perfil da GPU (perfis_gpu.conf): driver/CUDA minimos, NVSwitch, PCIe, NVLink, MIG e potencia por modelo + Verificacao de dependencias de cada componente (lib_dependencias.sh), Driver NVIDIA automatico, Fabric Manager (NVSwitch), reparo do sistema de pacotes, DCGM 4, CUDA/NCCL alinhados ao driver, Docker/NVIDIA Container Toolkit, Auditoria PCIe e de GPUs)
 # Codigos de saida: 0 = concluido | 1 = falha critica ou servidor em uso | 4 = driver NVIDIA (ou driver + Fabric Manager) instalado, reboot necessario
 # ATENCAO: altera o sistema (pacotes, servicos, kernel e reboot). Use somente em servidor dedicado ao teste.
 
+# Diretorio do usuario real: rodando com sudo, o Ubuntu define HOME=/root (o orquestrador ja passa o HOME certo)
+if [ "${HOME:-}" = "/root" ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ]; then
+    HOME=$(getent passwd "$SUDO_USER" | cut -d: -f6)
+fi
 BASE_DIR="$HOME/homologacao"
 mkdir -p "$BASE_DIR"/{inventario,dcgm,stress,benchmark,logs}
+# Logs de erro das instalacoes: ficam junto da homologacao e entram no pacote final
+ERR_DIR="$BASE_DIR/logs/01_instalacoes"
+mkdir -p "$ERR_DIR"
 
 # Quantidade de GPUs que o servidor deve ter (padrao da homologacao)
 EXPECTED_GPUS="${HOMOLOG_GPUS:-8}"   # o orquestrador repassa a opcao -n
@@ -26,6 +33,14 @@ if [ ! -f "$DEP_LIB" ]; then
 fi
 # shellcheck source=lib_dependencias.sh
 . "$DEP_LIB"
+DEP_LOG_DIR="$ERR_DIR"   # logs do apt da biblioteca de dependencias
+
+# Limites de tempo: uma GPU travada pode deixar o nvidia-smi (e outras ferramentas) sem resposta para sempre
+NVSMI_TIMEOUT="${NVSMI_TIMEOUT:-60}"      # cada chamada do nvidia-smi
+COLLECT_TIMEOUT="${COLLECT_TIMEOUT:-120}" # cada coleta do inventario (inclui o SEL do BMC)
+CONTAINER_TIMEOUT=300                     # teste de GPUs no container (pode incluir o download da imagem)
+nvsmi() { timeout "$NVSMI_TIMEOUT" nvidia-smi "$@"; }
+
 # Espaco livre minimo na raiz para os pacotes (CUDA Toolkit, DCGM, Docker): abaixo disso, so aviso
 MIN_ROOT_FREE_GB=25
 
@@ -36,7 +51,7 @@ MIN_ROOT_FREE_GB=25
 # ==============================================================================
 if [ -z "${HOMOLOG_IGNORAR_TRAVA:-}" ]; then
     GPU_APPS=""
-    command -v nvidia-smi &> /dev/null && GPU_APPS=$(timeout 30 nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | grep -v '^ *$' | tr '\n' ';')
+    command -v nvidia-smi &> /dev/null && GPU_APPS=$(nvsmi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | awk -F', *' '$1 ~ /^[0-9]+$/' | tr '\n' ';')   # so linhas com PID: erros do nvidia-smi e "[N/A]" (GPU pendente de reset) nao contam
     RUNNING_CTRS=""
     command -v docker &> /dev/null && RUNNING_CTRS=$(sudo docker ps -q 2>/dev/null | wc -l | tr -d ' ')
     if [ -n "$GPU_APPS" ] || [ "${RUNNING_CTRS:-0}" -gt 0 ]; then
@@ -110,10 +125,11 @@ log "Etapa: Preparacao base do sistema - Finalizado"
 BROKEN=$(broken_packages)
 if [ -n "$BROKEN" ]; then
     RUNNING_KVER=$(uname -r)
+    RUNNING_KBASE="${RUNNING_KVER%-*}"   # ex.: 6.8.0-50 (o pacote comum de headers nao tem o sufixo -generic)
     log "Etapa: Reparo do sistema de pacotes - Pacotes com erro: $(echo "$BROKEN" | tr '\n' ' ')"
     KERNEL_BROKEN=""; OTHER_BROKEN=""
     for p in $BROKEN; do
-        if [[ "$p" =~ ^linux-(image|headers|modules|modules-extra|signed-image|tools|cloud-tools|objects|signatures|generic|image-generic|headers-generic)(-|$) ]] && [[ "$p" != *"$RUNNING_KVER"* ]]; then
+        if [[ "$p" =~ ^linux-(image|headers|modules|modules-extra|signed-image|tools|cloud-tools|objects|signatures|generic|image-generic|headers-generic)(-|$) ]] && ! [[ "$p" =~ (^|-)${RUNNING_KBASE//./\\.}(-|$) ]]; then
             KERNEL_BROKEN="$KERNEL_BROKEN $p"
         else
             OTHER_BROKEN="$OTHER_BROKEN $p"
@@ -204,13 +220,16 @@ if dpkg -s cuda-keyring &>/dev/null; then
     log "Etapa: Repositorio NVIDIA CUDA (cuda-keyring) - Finalizado (Ja configurado)"
 else
     distribution=$(. /etc/os-release;echo $ID$VERSION_ID | sed -e 's/\.//g')
-    if wget -q https://developer.download.nvidia.com/compute/cuda/repos/$distribution/x86_64/cuda-keyring_1.1-1_all.deb -O /tmp/cuda-keyring.deb \
-        && sudo dpkg -i /tmp/cuda-keyring.deb &>/tmp/err_keyring.log; then
+    case "$(uname -m)" in aarch64) CUDA_ARCH="sbsa" ;; *) CUDA_ARCH="x86_64" ;; esac
+    KEYRING_DEB=$(mktemp --suffix=.deb)
+    if wget -q "https://developer.download.nvidia.com/compute/cuda/repos/$distribution/$CUDA_ARCH/cuda-keyring_1.1-1_all.deb" -O "$KEYRING_DEB" \
+        && sudo dpkg -i "$KEYRING_DEB" &>$ERR_DIR/err_keyring.log; then
         sudo apt-get update -y &>/dev/null || true
         log "Etapa: Repositorio NVIDIA CUDA (cuda-keyring) - Finalizado (Configurado com sucesso)"
     else
-        log "Etapa: Repositorio NVIDIA CUDA (cuda-keyring) - Erro: Falha ao configurar o repositorio para '$distribution'."
+        log "Etapa: Repositorio NVIDIA CUDA (cuda-keyring) - Erro: Falha ao configurar o repositorio para '$distribution/$CUDA_ARCH'."
     fi
+    rm -f "$KEYRING_DEB"
 fi
 if dpkg -s cuda-keyring &>/dev/null; then
     dep_record "Sistema base" "repositorio NVIDIA CUDA (cuda-keyring)" "configurado" "$(dpkg-query -W -f='${Version}' cuda-keyring 2>/dev/null)" OK
@@ -223,6 +242,7 @@ fi
 # Codigo de saida 4 = driver instalado ou pendente: REBOOT necessario.
 # ==============================================================================
 DRIVER_PIN=""          # opcional: fixa um branch do driver (ex.: 580); vazio = mais recente do repositorio
+DRIVER_LOAD_MARKER="/var/lib/gpu-homolog/driver_reboot"   # reboot ja feito para carregar o driver (evita loop)
 REBOOT_COUNTDOWN=60    # segundos de aviso antes do reboot (Ctrl+C cancela)
 
 request_reboot() {
@@ -241,14 +261,32 @@ request_reboot() {
 log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Iniciado"
 PCI_NV=$(lspci -d 10de: -nn 2>/dev/null | grep -cE "\[(0300|0302)\]" || true)
 if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
-    log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Finalizado (driver $(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1))"
+    log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Finalizado (driver $(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1))"
+    sudo rm -f "$DRIVER_LOAD_MARKER"
 elif command -v nvidia-smi &> /dev/null && dpkg -s nvidia-open &> /dev/null && [ ! -e /proc/driver/nvidia/version ]; then
-    # Driver instalado (provavelmente pelo proprio script) mas modulo do kernel ainda nao carregado
-    log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Aviso: driver instalado, mas o modulo do kernel nao esta carregado."
-    request_reboot "o driver NVIDIA esta instalado, mas so passa a funcionar apos reiniciar o servidor."
+    # Driver instalado, mas o modulo do kernel nao esta carregado: tenta carregar antes de pedir reboot
+    log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Aviso: driver instalado, mas o modulo do kernel nao esta carregado. Tentando carregar (modprobe nvidia)..."
+    MODPROBE_ERR=$(sudo modprobe nvidia 2>&1)
+    if [ -e /proc/driver/nvidia/version ] && timeout 30 nvidia-smi -L &> /dev/null; then
+        log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Finalizado (modulo carregado com modprobe, sem reboot)"
+        sudo rm -f "$DRIVER_LOAD_MARKER"
+    else
+        # Causa provavel: Secure Boot (modulo sem assinatura reconhecida) ou falha de compilacao no DKMS
+        SB_STATE=$(mokutil --sb-state 2>/dev/null | head -n1)
+        DKMS_STATE=$(dkms status 2>/dev/null | grep -i nvidia | tr '\n' ';' | head -c 300)
+        CAUSA="${MODPROBE_ERR:-modprobe sem mensagem}; Secure Boot: ${SB_STATE:-nao verificavel}; DKMS: ${DKMS_STATE:-nenhum modulo nvidia registrado}"
+        echo "$CAUSA" > "$ERR_DIR/err_driver_load.log"
+        if [ -f "$DRIVER_LOAD_MARKER" ]; then
+            log "NAO EXECUTADO: o driver NVIDIA esta instalado, mas o modulo do kernel nao carrega mesmo apos reiniciar ($CAUSA). Se o Secure Boot estiver habilitado, desabilite-o na BIOS; se o DKMS falhou, verifique os headers do kernel em uso."
+            exit 1
+        fi
+        log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - o modulo nao carregou ($CAUSA)."
+        sudo mkdir -p "$(dirname "$DRIVER_LOAD_MARKER")" && sudo touch "$DRIVER_LOAD_MARKER"
+        request_reboot "o driver NVIDIA esta instalado, mas o modulo do kernel nao carregou; reiniciar costuma resolver (uma tentativa)."
+    fi
 elif command -v nvidia-smi &> /dev/null; then
     # Driver carregado mas sem resposta: possivel GPU caida, tratado pela auditoria e pelo Modulo 2
-    ERR=$(timeout 30 nvidia-smi -L 2>&1 | tr '\n' ' ' | head -c 200)
+    ERR=$(nvsmi -L 2>&1 | tr '\n' ' ' | head -c 200)
     log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Erro: driver instalado, mas o nvidia-smi falhou: $ERR"
 else
     log "Etapa: Verificacao NVIDIA Driver (nvidia-smi) - Ausente. $PCI_NV GPU(s) NVIDIA no barramento PCIe."
@@ -272,16 +310,17 @@ else
         dep_record "Driver NVIDIA" "driver nouveau" "nao carregado" "carregado (o pacote nvidia-open o desativa no proximo boot)" AVISO
     fi
     log "Etapa: Instalacao do driver NVIDIA (open kernel modules) - Iniciado"
-    : > /tmp/err_driver_install.log
+    : > $ERR_DIR/err_driver_install.log
     if [ -n "$DRIVER_PIN" ]; then
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "nvidia-driver-pinning-$DRIVER_PIN" &>>/tmp/err_driver_install.log \
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "nvidia-driver-pinning-$DRIVER_PIN" &>>$ERR_DIR/err_driver_install.log \
             || log "Etapa: Instalacao do driver NVIDIA - Aviso: nao foi possivel fixar o branch $DRIVER_PIN."
     fi
-    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-open &>>/tmp/err_driver_install.log; then
+    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-open &>>$ERR_DIR/err_driver_install.log; then
         log "Etapa: Instalacao do driver NVIDIA (open kernel modules) - Finalizado (instalado com sucesso)"
+        sudo mkdir -p "$(dirname "$DRIVER_LOAD_MARKER")" && sudo touch "$DRIVER_LOAD_MARKER"   # se o modulo nao carregar apos este reboot, nao reinicia de novo
         request_reboot "o driver NVIDIA acabou de ser instalado e so passa a funcionar apos reiniciar o servidor."
     else
-        ERR=$(pkg_err /tmp/err_driver_install.log)
+        ERR=$(pkg_err $ERR_DIR/err_driver_install.log)
         log "Etapa: Instalacao do driver NVIDIA (open kernel modules) - Erro: $ERR"
         log "Falha Critica: nao foi possivel instalar o driver NVIDIA automaticamente. Instale-o manualmente e reinicie o servidor. Abortando."
         exit 1
@@ -291,7 +330,7 @@ fi
 # Dependencias de execucao do driver
 if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
     dep_record "Driver NVIDIA" "modulo do kernel nvidia" "carregado" "$(v=$(grep -oE "Kernel Module[^0-9]*[0-9.]+" /proc/driver/nvidia/version 2>/dev/null | head -n1); echo "${v:-carregado}")" OK
-    dep_record "Driver NVIDIA" "nvidia-smi" "responde" "$(timeout 30 nvidia-smi -L 2>/dev/null | grep -c "^GPU") GPU(s), driver $(timeout 30 nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)" OK
+    dep_record "Driver NVIDIA" "nvidia-smi" "responde" "$(nvsmi -L 2>/dev/null | grep -c "^GPU") GPU(s), driver $(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1)" OK
 elif command -v nvidia-smi &> /dev/null; then
     dep_record "Driver NVIDIA" "nvidia-smi" "responde" "instalado, mas sem resposta (ver auditoria de hardware)" AVISO
 else
@@ -305,13 +344,15 @@ DRIVER_UPG_MARKER="/var/lib/gpu-homolog/driver_atualizacao"   # evita repetir a 
 perfil_detectar
 perfil_salvar
 log "PERFIL DA GPU: $(perfil_resumo)"
+DRV_INFO=$(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
+[ -n "$DRV_INFO" ] && log "Driver NVIDIA: $DRV_INFO (branch ${DRV_INFO%%.*}; ${DRIVER_PIN:+branch fixado em $DRIVER_PIN}${DRIVER_PIN:-sem branch fixo: o mais recente do repositorio no momento da instalacao})"
 [ -n "$PERFIL_AVISO" ] && log "AVISO DE PERFIL: $PERFIL_AVISO"
 if [ "$PERFIL_ID" = "misto" ]; then
     log "NAO EXECUTADO: $PERFIL_ALERTA. A homologacao avalia um unico modelo de GPU por servidor."
     exit 1
 fi
 if [ -n "$PERFIL_DRIVER_MIN" ] && command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; then
-    DRV_NOW=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
+    DRV_NOW=$(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
     if dep_version_ge "$DRV_NOW" "$PERFIL_DRIVER_MIN"; then
         dep_record "Driver NVIDIA" "versao minima do perfil $PERFIL_ID" ">= $PERFIL_DRIVER_MIN" "$DRV_NOW" OK
         sudo rm -f "$DRIVER_UPG_MARKER"
@@ -320,13 +361,13 @@ if [ -n "$PERFIL_DRIVER_MIN" ] && command -v nvidia-smi &> /dev/null && timeout 
         log "Etapa: Driver NVIDIA - versao $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN do perfil $PERFIL_ID (CUDA $PERFIL_CUDA_MIN). Atualizando o driver..."
         sudo mkdir -p "$(dirname "$DRIVER_UPG_MARKER")" && sudo touch "$DRIVER_UPG_MARKER"
         OPEN_ANTES=$(dpkg-query -W -f='${Version}' nvidia-open 2>/dev/null || true)
-        if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-open &>/tmp/err_driver_upgrade.log; then
+        if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-open &>$ERR_DIR/err_driver_upgrade.log; then
             if [ "$(dpkg-query -W -f='${Version}' nvidia-open 2>/dev/null || true)" != "$OPEN_ANTES" ]; then
                 request_reboot "o driver NVIDIA foi atualizado para atender ao minimo do perfil $PERFIL_ID ($PERFIL_DRIVER_MIN) e so passa a funcionar apos reiniciar o servidor."
             fi
-            echo "o repositorio nao tem versao mais nova do nvidia-open (instalada: ${OPEN_ANTES:-driver de outra fonte})" >> /tmp/err_driver_upgrade.log
+            echo "o repositorio nao tem versao mais nova do nvidia-open (instalada: ${OPEN_ANTES:-driver de outra fonte})" >> $ERR_DIR/err_driver_upgrade.log
         fi
-        log "ALERTA CRITICO DE SOFTWARE: driver NVIDIA $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN exigido pelo perfil $PERFIL_ID e a atualizacao falhou: $(pkg_err /tmp/err_driver_upgrade.log; tail -n1 /tmp/err_driver_upgrade.log)"
+        log "ALERTA CRITICO DE SOFTWARE: driver NVIDIA $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN exigido pelo perfil $PERFIL_ID e a atualizacao falhou: $(pkg_err $ERR_DIR/err_driver_upgrade.log; tail -n1 $ERR_DIR/err_driver_upgrade.log)"
         dep_record "Driver NVIDIA" "versao minima do perfil $PERFIL_ID" ">= $PERFIL_DRIVER_MIN" "$DRV_NOW (atualizacao falhou)" FALTANDO
     else
         log "ALERTA CRITICO DE SOFTWARE: driver NVIDIA $DRV_NOW abaixo do minimo $PERFIL_DRIVER_MIN exigido pelo perfil $PERFIL_ID; a atualizacao automatica ja foi tentada. Instale um driver >= $PERFIL_DRIVER_MIN."
@@ -379,9 +420,9 @@ fi
 
 if [ "$IS_NVSWITCH" = true ]; then
     log "Etapa: Fabric Manager (servidor com NVSwitch) - Iniciado"
-    DRV_VER=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
+    DRV_VER=$(nvsmi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -n1 | tr -d ' ')
     DRV_BRANCH="${DRV_VER%%.*}"
-    CC_MAJOR=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 | tr -d ' ')
+    CC_MAJOR=$(nvsmi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | cut -d. -f1 | tr -d ' ')
     BLACKWELL=false; [ "${CC_MAJOR:-0}" -ge 10 ] 2>/dev/null && BLACKWELL=true
 
     # Dependencias de execucao, antes de instalar ou reiniciar o servico.
@@ -401,7 +442,13 @@ if [ "$IS_NVSWITCH" = true ]; then
         log "Etapa: Fabric Manager - Fabric nao concluido (estado: $(fabric_states | sort | uniq -c | tr -s ' ' | tr '\n' ';')). Driver $DRV_VER, Fabric Manager instalado: $(fm_version)"
         # Pacotes complementares: NSCQ (monitoramento pelo DCGM) e, no Blackwell, NVSDM e NVLSM
         FM_EXTRA=""
-        for p in libnvidia-nscq libnvidia-nscq-$DRV_BRANCH; do repo_has "$p" && { FM_EXTRA="$p"; break; }; done
+        # NSCQ: prefere o pacote que tem a versao do driver; senao, o primeiro disponivel
+        for p in libnvidia-nscq libnvidia-nscq-$DRV_BRANCH; do
+            [ -n "$(repo_version_for "$p" "$DRV_VER")" ] && { FM_EXTRA="$p"; break; }
+        done
+        if [ -z "$FM_EXTRA" ]; then
+            for p in libnvidia-nscq libnvidia-nscq-$DRV_BRANCH; do repo_has "$p" && { FM_EXTRA="$p"; break; }; done
+        fi
         if [ "$BLACKWELL" = true ]; then
             for p in libnvsdm nvlsm; do repo_has "$p" && FM_EXTRA="$FM_EXTRA $p"; done
         fi
@@ -429,28 +476,28 @@ if [ "$IS_NVSWITCH" = true ]; then
             fi
             if [ -n "$FM_SPEC" ]; then
                 log "Etapa: Fabric Manager - Instalando $FM_SPEC $FM_EXTRA"
-                if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades $FM_SPEC $FM_EXTRA &>/tmp/err_fm_install.log; then
+                if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades $FM_SPEC $FM_EXTRA &>$ERR_DIR/err_fm_install.log; then
                     log "Etapa: Fabric Manager - Instalado (versao $(fm_version))"
                 else
-                    log "Etapa: Fabric Manager - Erro: Falha na instalacao: $(pkg_err /tmp/err_fm_install.log)"
+                    log "Etapa: Fabric Manager - Erro: Falha na instalacao: $(pkg_err $ERR_DIR/err_fm_install.log)"
                 fi
             elif [ ! -f "$FM_MARKER" ]; then
                 # 2. Sem Fabric Manager para este driver (ex.: driver de outra fonte): realinha driver + FM e reinicia
                 log "Etapa: Fabric Manager - Nao ha Fabric Manager $DRV_VER no repositorio. Realinhando driver e Fabric Manager pelo repositorio NVIDIA (branch $DRV_BRANCH)..."
                 sudo mkdir -p "$(dirname "$FM_MARKER")" && sudo touch "$FM_MARKER"
-                repo_has "nvidia-driver-pinning-$DRV_BRANCH" && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "nvidia-driver-pinning-$DRV_BRANCH" &>/tmp/err_fm_realign.log
-                if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades nvidia-open nvidia-fabricmanager $FM_EXTRA &>>/tmp/err_fm_realign.log; then
+                repo_has "nvidia-driver-pinning-$DRV_BRANCH" && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "nvidia-driver-pinning-$DRV_BRANCH" &>$ERR_DIR/err_fm_realign.log
+                if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades nvidia-open nvidia-fabricmanager $FM_EXTRA &>>$ERR_DIR/err_fm_realign.log; then
                     sudo systemctl enable nvidia-fabricmanager &>/dev/null || true
                     request_reboot "driver NVIDIA e Fabric Manager foram realinhados na mesma versao e so passam a funcionar apos reiniciar o servidor."
                 else
-                    log "Etapa: Fabric Manager - Erro: falha ao realinhar driver e Fabric Manager: $(pkg_err /tmp/err_fm_realign.log)"
+                    log "Etapa: Fabric Manager - Erro: falha ao realinhar driver e Fabric Manager: $(pkg_err $ERR_DIR/err_fm_realign.log)"
                 fi
             else
                 log "Etapa: Fabric Manager - Erro: o realinhamento de driver e Fabric Manager ja foi tentado e a versao continua divergente (driver $DRV_VER, Fabric Manager ${INST_FM:-ausente})."
             fi
         elif [ -n "$FM_EXTRA" ]; then
-            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $FM_EXTRA &>/tmp/err_fm_extra.log \
-                || log "Etapa: Fabric Manager - Aviso: falha ao instalar componentes ($FM_EXTRA): $(pkg_err /tmp/err_fm_extra.log)"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $FM_EXTRA &>$ERR_DIR/err_fm_extra.log \
+                || log "Etapa: Fabric Manager - Aviso: falha ao instalar componentes ($FM_EXTRA): $(pkg_err $ERR_DIR/err_fm_extra.log)"
         fi
 
         # 3. Ativa (ou reinicia) o servico e aguarda o treinamento do NVLink
@@ -532,15 +579,15 @@ if [ -n "$PERFIL_CUDA_MIN" ] && dep_version_ge "$PERFIL_CUDA_MIN" "$MIN_CUDA_VER
 fi
 
 # Retorna sucesso se a versao $1 for maior ou igual a $2
-version_ge() { [ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" = "$2" ]; }
+version_ge() { dep_version_ge "$@"; }
 
 # Remove o CUDA antigo do Ubuntu (12.0, sem suporte a Blackwell) para evitar dois nvcc no sistema
 if dpkg -s nvidia-cuda-toolkit &>/dev/null; then
     log "Etapa: Remocao do nvidia-cuda-toolkit do Ubuntu - Iniciado"
-    if sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y nvidia-cuda-toolkit &>/tmp/err_remove_cuda.log; then
+    if sudo DEBIAN_FRONTEND=noninteractive apt-get remove -y nvidia-cuda-toolkit &>$ERR_DIR/err_remove_cuda.log; then
         log "Etapa: Remocao do nvidia-cuda-toolkit do Ubuntu - Finalizado"
     else
-        ERR=$(pkg_err /tmp/err_remove_cuda.log)
+        ERR=$(pkg_err $ERR_DIR/err_remove_cuda.log)
         log "Etapa: Remocao do nvidia-cuda-toolkit do Ubuntu - Erro: $ERR"
     fi
 fi
@@ -548,9 +595,9 @@ fi
 # Versao maxima de CUDA suportada pelo driver (compativel com o formato antigo e o novo do driver 620+)
 get_driver_cuda() {
     local v
-    v=$(nvidia-smi -q 2>/dev/null | grep -oE "CUDA UMD Version *: *[0-9]+\.[0-9]+" | grep -oE "[0-9]+\.[0-9]+$" | head -n1)
-    [ -z "$v" ] && v=$(nvidia-smi -q 2>/dev/null | grep -oE "CUDA Version *: *[0-9]+\.[0-9]+" | grep -oE "[0-9]+\.[0-9]+$" | head -n1)
-    [ -z "$v" ] && v=$(nvidia-smi 2>/dev/null | grep -oE "CUDA (UMD )?Version: *[0-9]+\.[0-9]+" | grep -oE "[0-9]+\.[0-9]+$" | head -n1)
+    v=$(nvsmi -q 2>/dev/null | grep -oE "CUDA UMD Version *: *[0-9]+\.[0-9]+" | grep -oE "[0-9]+\.[0-9]+$" | head -n1)
+    [ -z "$v" ] && v=$(nvsmi -q 2>/dev/null | grep -oE "CUDA Version *: *[0-9]+\.[0-9]+" | grep -oE "[0-9]+\.[0-9]+$" | head -n1)
+    [ -z "$v" ] && v=$(nvsmi 2>/dev/null | grep -oE "CUDA (UMD )?Version: *[0-9]+\.[0-9]+" | grep -oE "[0-9]+\.[0-9]+$" | head -n1)
     if [ -z "$v" ] && command -v python3 &> /dev/null; then
         v=$(python3 -c 'import ctypes; l = ctypes.CDLL("libcuda.so.1"); x = ctypes.c_int(); l.cuDriverGetVersion(ctypes.byref(x)); print("%d.%d" % (x.value // 1000, (x.value % 1000) // 10))' 2>/dev/null)
     fi
@@ -583,10 +630,10 @@ else
         CUDA_PKG="cuda-toolkit-${CUDA_VER/./-}"
         if dpkg -s "$CUDA_PKG" &>/dev/null; then
             log "Etapa: Instalacao do CUDA Toolkit - Finalizado ($CUDA_PKG ja instalado)"
-        elif sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$CUDA_PKG" &>/tmp/err_cuda_install.log; then
+        elif sudo DEBIAN_FRONTEND=noninteractive apt-get install -y "$CUDA_PKG" &>$ERR_DIR/err_cuda_install.log; then
             log "Etapa: Instalacao do CUDA Toolkit - Finalizado ($CUDA_PKG instalado com sucesso)"
         else
-            ERR=$(pkg_err /tmp/err_cuda_install.log)
+            ERR=$(pkg_err $ERR_DIR/err_cuda_install.log)
             log "Etapa: Instalacao do CUDA Toolkit - Erro: Falha na instalacao de $CUDA_PKG: $ERR"
             CUDA_VER=""
         fi
@@ -610,10 +657,10 @@ if [ -n "$CUDA_VER" ]; then
         log "Etapa: Instalacao da NCCL - Erro: nenhuma versao de libnccl2 compativel com CUDA $CUDA_VER no repositorio."
     elif [ "$NCCL_INSTALLED" = "$NCCL_VER" ] && dpkg -s libnccl-dev &>/dev/null; then
         log "Etapa: Instalacao da NCCL - Finalizado ($NCCL_VER ja instalada)"
-    elif sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "libnccl2=$NCCL_VER" "libnccl-dev=$NCCL_VER" &>/tmp/err_nccl_install.log; then
+    elif sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --allow-downgrades "libnccl2=$NCCL_VER" "libnccl-dev=$NCCL_VER" &>$ERR_DIR/err_nccl_install.log; then
         log "Etapa: Instalacao da NCCL - Finalizado ($NCCL_VER instalada com sucesso)"
     else
-        ERR=$(pkg_err /tmp/err_nccl_install.log)
+        ERR=$(pkg_err $ERR_DIR/err_nccl_install.log)
         log "Etapa: Instalacao da NCCL - Erro: Falha na instalacao de $NCCL_VER: $ERR"
     fi
 fi
@@ -650,7 +697,7 @@ int main() {
 }
 CUEOF
     CT_GENCODE=""
-    for cc in $(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' .' | sort -u); do
+    for cc in $(nvsmi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | tr -d ' .' | sort -u); do
         [[ "$cc" =~ ^[0-9]+$ ]] && CT_GENCODE="$CT_GENCODE -gencode=arch=compute_${cc},code=sm_${cc}"
     done
     if CT_OUT=$(cd "$CT_DIR" && timeout 300 /usr/local/cuda/bin/nvcc $CT_GENCODE -o teste teste.cu 2>&1); then
@@ -704,21 +751,21 @@ else
     if dpkg -s datacenter-gpu-manager &>/dev/null || dpkg -s datacenter-gpu-manager-config &>/dev/null; then
         log "Etapa: Migracao do DCGM 3.x para o DCGM 4 - Removendo pacotes antigos..."
         sudo systemctl stop nvidia-dcgm &>/dev/null || true
-        if sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y datacenter-gpu-manager datacenter-gpu-manager-config &>/tmp/err_dcgm_purge.log; then
+        if sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y datacenter-gpu-manager datacenter-gpu-manager-config &>$ERR_DIR/err_dcgm_purge.log; then
             log "Etapa: Migracao do DCGM 3.x para o DCGM 4 - DCGM 3.x removido"
         else
-            ERR=$(pkg_err /tmp/err_dcgm_purge.log)
+            ERR=$(pkg_err $ERR_DIR/err_dcgm_purge.log)
             log "Etapa: Migracao do DCGM 3.x para o DCGM 4 - Aviso: falha ao remover o DCGM 3.x: $ERR"
         fi
     fi
 
     log "Etapa: Verificacao de instalacao do DCGM 4 ($DCGM_PKG) - Ausente. Iniciando instalacao oficial..."
     sudo apt-get update -y &>/dev/null || true
-    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --install-recommends "$DCGM_PKG" &>/tmp/err_dcgm_install.log; then
+    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --install-recommends "$DCGM_PKG" &>$ERR_DIR/err_dcgm_install.log; then
         sudo systemctl enable --now nvidia-dcgm &>/dev/null || true
         log "Etapa: Verificacao de instalacao do DCGM 4 ($DCGM_PKG) - Finalizado (Instalado com sucesso)"
     else
-        ERR=$(pkg_err /tmp/err_dcgm_install.log)
+        ERR=$(pkg_err $ERR_DIR/err_dcgm_install.log)
         log "Etapa: Verificacao de instalacao do DCGM 4 ($DCGM_PKG) - Erro: Falha na instalacao: $ERR"
     fi
 fi
@@ -740,9 +787,19 @@ if command -v dcgmi &> /dev/null; then
         done
 
         if [ "$DCGM_READY" = false ] && command -v nv-hostengine &> /dev/null; then
-            sudo nv-hostengine &>/dev/null &
-            sleep 2
-            sudo dcgmi discovery -l &>/dev/null && DCGM_READY=true
+            # Antes de iniciar o hostengine fora do systemd: encerra processos orfaos e tenta o servico mais uma vez
+            sudo pkill -x nv-hostengine &>/dev/null || true
+            sleep 1
+            sudo systemctl restart nvidia-dcgm &>/dev/null || true
+            sleep 3
+            if timeout 30 sudo dcgmi discovery -l &>/dev/null; then
+                DCGM_READY=true
+            else
+                sudo nv-hostengine &>/dev/null &
+                sleep 2
+                timeout 30 sudo dcgmi discovery -l &>/dev/null && DCGM_READY=true
+                [ "$DCGM_READY" = true ] && log "Etapa: Servico DCGM - Aviso: o servico nvidia-dcgm nao subiu; usando nv-hostengine iniciado fora do systemd."
+            fi
         fi
 
         if [ "$DCGM_READY" = true ]; then
@@ -784,10 +841,10 @@ NVIDIA_CTK_VERSION="1.20.2-1"
 log "Etapa: Verificacao do Docker - Iniciado"
 if ! command -v docker &> /dev/null; then
     log "Etapa: Verificacao do Docker - Ausente. Instalando pacote 'docker.io'..."
-    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io &>/tmp/err_docker_install.log; then
+    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y docker.io &>$ERR_DIR/err_docker_install.log; then
         log "Etapa: Verificacao do Docker - Finalizado (Instalado com sucesso)"
     else
-        ERR=$(pkg_err /tmp/err_docker_install.log)
+        ERR=$(pkg_err $ERR_DIR/err_docker_install.log)
         log "Etapa: Verificacao do Docker - Erro: Falha na instalacao: $ERR"
     fi
 else
@@ -802,21 +859,26 @@ if ! command -v nvidia-ctk &> /dev/null; then
     log "Etapa: Verificacao do NVIDIA Container Toolkit (nvidia-ctk) - Ausente. Configurando repositorio oficial e instalando versao $NVIDIA_CTK_VERSION..."
     sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates curl gnupg2 &>/dev/null || true
     curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | sudo gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
-    curl -s -L https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list | \
-        sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
-        sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
+    # So grava a lista de fontes se o download veio de fato (uma pagina de erro quebraria o apt-get update)
+    CTK_LIST=$(curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list 2>>$ERR_DIR/err_ctk_install.log || true)
+    if echo "$CTK_LIST" | grep -q "^deb "; then
+        echo "$CTK_LIST" | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' | \
+            sudo tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
+    else
+        log "Etapa: Verificacao do NVIDIA Container Toolkit (nvidia-ctk) - Erro: lista de fontes do repositorio NVIDIA nao obtida (download falhou ou conteudo invalido); repositorio nao configurado."
+    fi
     sudo apt-get update -y &>/dev/null || true
 
     CTK_PKGS="nvidia-container-toolkit nvidia-container-toolkit-base libnvidia-container-tools libnvidia-container1"
     CTK_PINNED=""
     for p in $CTK_PKGS; do CTK_PINNED="$CTK_PINNED $p=$NVIDIA_CTK_VERSION"; done
 
-    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CTK_PINNED &>/tmp/err_ctk_install.log; then
+    if sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CTK_PINNED &>$ERR_DIR/err_ctk_install.log; then
         log "Etapa: Verificacao do NVIDIA Container Toolkit (nvidia-ctk) - Finalizado (Instalada a versao $NVIDIA_CTK_VERSION)"
-    elif sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CTK_PKGS &>>/tmp/err_ctk_install.log; then
+    elif sudo DEBIAN_FRONTEND=noninteractive apt-get install -y $CTK_PKGS &>>$ERR_DIR/err_ctk_install.log; then
         log "Etapa: Verificacao do NVIDIA Container Toolkit (nvidia-ctk) - Aviso: versao $NVIDIA_CTK_VERSION indisponivel no repositorio; instalada a versao mais recente."
     else
-        ERR=$(pkg_err /tmp/err_ctk_install.log)
+        ERR=$(pkg_err $ERR_DIR/err_ctk_install.log)
         log "Etapa: Verificacao do NVIDIA Container Toolkit (nvidia-ctk) - Erro: Falha na instalacao: $ERR"
     fi
 else
@@ -829,24 +891,24 @@ if command -v docker &> /dev/null && command -v nvidia-ctk &> /dev/null; then
     # Verifica o runtime registrado (a saida completa do docker info cita "nvidia" mesmo sem o runtime configurado)
     if sudo docker info --format '{{json .Runtimes}}' 2>/dev/null | grep -q '"nvidia"'; then
         log "Etapa: Configuracao do runtime NVIDIA no Docker - Finalizado (Ja configurado)"
-    elif sudo nvidia-ctk runtime configure --runtime=docker &>/tmp/err_ctk_config.log && sudo systemctl restart docker &>>/tmp/err_ctk_config.log; then
+    elif sudo nvidia-ctk runtime configure --runtime=docker &>$ERR_DIR/err_ctk_config.log && sudo systemctl restart docker &>>$ERR_DIR/err_ctk_config.log; then
         log "Etapa: Configuracao do runtime NVIDIA no Docker - Finalizado (Configurado e Docker reiniciado)"
     else
-        ERR=$(pkg_err /tmp/err_ctk_config.log)
+        ERR=$(pkg_err $ERR_DIR/err_ctk_config.log)
         log "Etapa: Configuracao do runtime NVIDIA no Docker - Erro: $ERR"
     fi
 
     # Valida se o container enxerga todas as GPUs esperadas (requisito do Modulo 5)
     log "Etapa: Validacao de GPUs dentro do container Docker - Iniciado"
-    CONTAINER_OUT=$(sudo docker run --rm --gpus all ubuntu nvidia-smi -L 2>&1 || true)
+    CONTAINER_OUT=$(sudo timeout "$CONTAINER_TIMEOUT" docker run --rm --gpus all ubuntu nvidia-smi -L 2>&1 || true)
     CONTAINER_GPUS=$(echo "$CONTAINER_OUT" | grep -cE "^GPU [0-9]+:" || true)
     if [ "$CONTAINER_GPUS" -lt "$EXPECTED_GPUS" ]; then
         # Autocorrecao: reconfigura o runtime NVIDIA, reinicia o Docker e tenta mais uma vez
         log "Etapa: Validacao de GPUs dentro do container Docker - Aviso: $CONTAINER_GPUS/$EXPECTED_GPUS GPUs; reconfigurando o runtime NVIDIA e tentando novamente..."
-        sudo nvidia-ctk runtime configure --runtime=docker &>>/tmp/err_ctk_config.log
-        sudo systemctl restart docker &>>/tmp/err_ctk_config.log
+        sudo nvidia-ctk runtime configure --runtime=docker &>>$ERR_DIR/err_ctk_config.log
+        sudo systemctl restart docker &>>$ERR_DIR/err_ctk_config.log
         sleep 5
-        CONTAINER_OUT=$(sudo docker run --rm --gpus all ubuntu nvidia-smi -L 2>&1 || true)
+        CONTAINER_OUT=$(sudo timeout "$CONTAINER_TIMEOUT" docker run --rm --gpus all ubuntu nvidia-smi -L 2>&1 || true)
         CONTAINER_GPUS=$(echo "$CONTAINER_OUT" | grep -cE "^GPU [0-9]+:" || true)
     fi
     if [ "$CONTAINER_GPUS" -ge "$EXPECTED_GPUS" ]; then
@@ -880,11 +942,16 @@ collect_data() {
     local output_file="$3"
 
     log "Etapa: $step_name - Iniciado"
-    if eval "$command_to_run" > "$output_file" 2>&1; then
+    local rc=0
+    timeout "$COLLECT_TIMEOUT" bash -c "$command_to_run" > "$output_file" 2>&1 || rc=$?
+    if [ "$rc" -eq 0 ]; then
         log "Etapa: $step_name - Finalizado"
     else
         ERR=$(tr '\n' ' ' < "$output_file" | sed 's/ *$//' | head -c 250)
         [ -z "$ERR" ] && ERR="Codigo de retorno diferente de zero sem mensagem."
+        if [ "$rc" -eq 124 ]; then
+            ERR="sem resposta em ${COLLECT_TIMEOUT}s (timeout)$( [ -s "$output_file" ] && echo ". Saida parcial: $ERR")"
+        fi
         log "Etapa: $step_name - Erro: $ERR"
     fi
 }
@@ -938,7 +1005,7 @@ PCIE_FAIL=0
 PCIE_PERFIL_DIV=""
 
 PCIE_FIELDS="index,pci.bus_id,pcie.link.gen.max,pcie.link.width.current,pcie.link.gen.gpumax"
-nvidia-smi --query-gpu=pcie.link.gen.gpumax --format=csv,noheader &> /dev/null || PCIE_FIELDS="index,pci.bus_id,pcie.link.gen.max,pcie.link.width.current"
+nvsmi --query-gpu=pcie.link.gen.gpumax --format=csv,noheader &> /dev/null || PCIE_FIELDS="index,pci.bus_id,pcie.link.gen.max,pcie.link.width.current"
 
 log "--- Validacao do Link PCIe (esperado: geracao maxima suportada pela GPU, x$EXPECTED_PCIE_WIDTH) ---"
 while IFS=', ' read -r idx bus gen_max width_cur gpu_gen_max; do
@@ -958,7 +1025,7 @@ while IFS=', ' read -r idx bus gen_max width_cur gpu_gen_max; do
     else
         log "GPU $idx ($bus): OK - Gen$gen_max x$width_cur (maximo da GPU: Gen$exp_gen)"
     fi
-done < <(nvidia-smi --query-gpu="$PCIE_FIELDS" --format=csv,noheader,nounits 2>/dev/null)
+done < <(nvsmi --query-gpu="$PCIE_FIELDS" --format=csv,noheader,nounits 2>/dev/null)
 
 [ -n "$PCIE_PERFIL_DIV" ] && log "AVISO DE PERFIL: GPU(s) informam geracao PCIe maxima diferente da prevista no perfil $PERFIL_ID (Gen$PERFIL_PCIE_GEN):$PCIE_PERFIL_DIV."
 
@@ -995,13 +1062,18 @@ if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; 
     fi
 
     # MIG: precisa estar desligado (o MIG divide a GPU e limita DCGM, NCCL e vLLM)
-    MIG_ON=$(nvidia-smi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
+    MIG_ON=$(nvsmi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
     if [ -n "$MIG_ON" ]; then
         log "Etapa: MIG - habilitado nas GPUs $MIG_ON; desativando..."
-        sudo nvidia-smi -mig 0 &>/tmp/err_mig.log || true
-        MIG_ON=$(nvidia-smi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
+        sudo timeout "$NVSMI_TIMEOUT" nvidia-smi -mig 0 &>$ERR_DIR/err_mig.log || true
+        MIG_ON=$(nvsmi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
         if [ -n "$MIG_ON" ]; then
-            log "ALERTA CRITICO DE SOFTWARE: MIG continua habilitado nas GPUs $MIG_ON (a desativacao pode exigir reset da GPU ou reboot: $(tr '\n' ' ' < /tmp/err_mig.log | head -c 200))."
+            # No Hopper/Blackwell a mudanca so vale apos reset da GPU (servidor dedicado: reset permitido)
+            for g in $MIG_ON; do sudo timeout 120 nvidia-smi -r -i "$g" &>>$ERR_DIR/err_mig.log || true; done
+        fi
+        MIG_ON=$(nvsmi --query-gpu=index,mig.mode.current --format=csv,noheader 2>/dev/null | awk -F', *' '$2 == "Enabled" {print $1}' | tr '\n' ' ' | sed 's/ $//')
+        if [ -n "$MIG_ON" ]; then
+            log "ALERTA CRITICO DE SOFTWARE: MIG continua habilitado nas GPUs $MIG_ON (a desativacao pode exigir reset da GPU ou reboot: $(tr '\n' ' ' < $ERR_DIR/err_mig.log | head -c 200))."
             dep_record "Perfil da GPU" "MIG desligado" "Disabled" "Enabled nas GPUs $MIG_ON" FALTANDO
         else
             dep_record "Perfil da GPU" "MIG desligado" "Disabled" "desativado agora" CORRIGIDO
@@ -1011,12 +1083,12 @@ if command -v nvidia-smi &> /dev/null && timeout 30 nvidia-smi -L &> /dev/null; 
     fi
 
     # Potencia: limite atual abaixo do padrao da GPU = power capping (reduz desempenho)
-    PWR_CAP=$(nvidia-smi --query-gpu=index,power.limit,power.default_limit --format=csv,noheader,nounits 2>/dev/null \
+    PWR_CAP=$(nvsmi --query-gpu=index,power.limit,power.default_limit --format=csv,noheader,nounits 2>/dev/null \
         | awk -F', *' '$2 ~ /^[0-9.]+$/ && $3 ~ /^[0-9.]+$/ && $2 + 1 < $3 { printf "%sGPU %s: %.0f W (padrao %.0f W)", (n++ ? "; " : ""), $1, $2, $3 }')
-    PWR_DEF=$(nvidia-smi --query-gpu=power.default_limit --format=csv,noheader,nounits 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')
+    PWR_DEF=$(nvsmi --query-gpu=power.default_limit --format=csv,noheader,nounits 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')
     log "Potencia: limite padrao ${PWR_DEF:-?} W por GPU (nominal do perfil: ${PERFIL_POTENCIA_W:-?} W)."
     [ -n "$PWR_CAP" ] && log "AVISO DE PLATAFORMA: limite de potencia abaixo do padrao da GPU (power capping): $PWR_CAP."
-    MEM_TOT=$(nvidia-smi --query-gpu=memory.total --format=csv,noheader 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')
+    MEM_TOT=$(nvsmi --query-gpu=memory.total --format=csv,noheader 2>/dev/null | sort -u | tr '\n' ' ' | sed 's/ $//')
     log "Memoria por GPU: ${MEM_TOT:-?} (nominal do perfil: ${PERFIL_MEM_GB:-?} GB; a memoria utilizavel e menor que a nominal)."
 fi
 
@@ -1027,7 +1099,7 @@ fi
 log "--- Verificacao do IOMMU (P2P entre GPUs) ---"
 IOMMU_MODE="desligado"
 if [ -n "$(ls -A /sys/kernel/iommu_groups 2>/dev/null)" ]; then
-    GPU_BDF=$(nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | head -n1 | tr 'A-F' 'a-f')
+    GPU_BDF=$(nvsmi --query-gpu=pci.bus_id --format=csv,noheader 2>/dev/null | head -n1 | tr 'A-F' 'a-f')
     GPU_BDF="${GPU_BDF: -12}"
     IOMMU_TYPE=$(cat "/sys/bus/pci/devices/$GPU_BDF/iommu_group/type" 2>/dev/null)
     case "$IOMMU_TYPE" in
@@ -1055,19 +1127,31 @@ RECOVERY_NEEDED=$(grep "GPU Recovery Action" "$BASE_DIR/inventario/nvidia-smi-q.
 
 log "GPUs esperadas: $EXPECTED_GPUS | GPUs no barramento PCIe (lspci): $PCI_GPUS | GPUs saudaveis no driver: $SMI_GPUS"
 
+# Todos os problemas sao listados (nao so o primeiro): o relatorio completo serve de base para RMA
+HW_ALERTS=0
 if [ "$PCI_GPUS" -lt "$EXPECTED_GPUS" ]; then
+    HW_ALERTS=$((HW_ALERTS + 1))
     log "ALERTA CRITICO DE HARDWARE: Esperadas $EXPECTED_GPUS GPUs, mas apenas $PCI_GPUS aparecem no barramento PCIe!"
     log "RECOMENDACAO: GPU ausente do barramento. Verifique encaixe/riser, cabos de energia e configuracao PCIe na BIOS. Um reboot pode nao resolver."
-elif [ "$SMI_GPUS" -lt "$PCI_GPUS" ] || grep -qiE "Unknown Error|Unable to determine" "$BASE_DIR/inventario/gpus.txt" 2>/dev/null; then
-    log "ALERTA CRITICO DE HARDWARE: Nem todas as GPUs estao acessiveis pelo driver! Verifique $BASE_DIR/inventario/gpus.txt"
+fi
+if [ "$SMI_GPUS" -lt "$PCI_GPUS" ] || grep -qiE "Unknown Error|Unable to determine" "$BASE_DIR/inventario/gpus.txt" 2>/dev/null; then
+    HW_ALERTS=$((HW_ALERTS + 1))
+    log "ALERTA CRITICO DE HARDWARE: Nem todas as GPUs estao acessiveis pelo driver ($SMI_GPUS de $PCI_GPUS no barramento)! Verifique $BASE_DIR/inventario/gpus.txt"
     log "RECOMENDACAO: Execute um REBOOT FISICO no servidor antes de iniciar qualquer teste."
-elif [ -n "$RECOVERY_NEEDED" ]; then
+fi
+if [ -n "$RECOVERY_NEEDED" ]; then
+    HW_ALERTS=$((HW_ALERTS + 1))
     log "ALERTA CRITICO DE DRIVER: Uma ou mais GPUs exigem reinicializacao (GPU Recovery Action != None)."
     log "RECOMENDACAO: Execute um REBOOT FISICO no servidor antes de iniciar qualquer teste."
-elif [ "$PCIE_FAIL" -gt 0 ]; then
+fi
+if [ "$PCIE_FAIL" -gt 0 ]; then
+    HW_ALERTS=$((HW_ALERTS + 1))
     log "ALERTA CRITICO DE PCIe: $PCIE_FAIL GPU(s) com link degradado. Verifique encaixe/riser, slot e configuracao PCIe na BIOS."
-else
+fi
+if [ "$HW_ALERTS" -eq 0 ]; then
     log "STATUS DO HARDWARE: SAUDAVEL ($SMI_GPUS/$EXPECTED_GPUS GPUs operacionais e sem pendencia de reboot)."
+else
+    log "STATUS DO HARDWARE: $HW_ALERTS problema(s) encontrado(s) (detalhes acima)."
 fi
 
 log "--- Script de Inventario Concluido ---"

@@ -270,6 +270,8 @@ Para referências de desempenho (banda do NCCL e throughput do vLLM) não há va
 - **Prepara o sistema de pacotes:** desativa as atualizações automáticas do Ubuntu durante o teste (elas travam o apt e instalam kernel novo), espera instalações em andamento e conclui instalações interrompidas. Se a instalação quebrada for de um kernel diferente do que está em uso (caso típico: o DKMS não consegue compilar o módulo NVIDIA para o kernel novo), remove esses pacotes e trava o kernel. Em qualquer outro caso, emite um único `AVISO DE SOFTWARE` com a causa. O registro completo fica em `inventario/pacotes_reparo.log`.
 - Identifica o **perfil da GPU** (veja [Perfis de GPU](#perfis-de-gpu)) e aplica os requisitos dele: driver e CUDA mínimos, NVSwitch, links NVLink, MIG desligado e limite de potência.
 - Verifica as dependências de cada componente que instala (veja [Verificação de dependências](#verificação-de-dependências)) e começa um registro novo em `inventario/dependencias.txt` a cada execução.
+- Se o driver estiver instalado mas o módulo do kernel não carregar, tenta `modprobe nvidia` antes de pedir reboot. Se não carregar, registra a causa (erro do `modprobe`, Secure Boot e `dkms status`) e reinicia **uma vez**; se o módulo continuar sem carregar, o resultado é NÃO EXECUTADO com a causa, sem loop de reboot.
+- O driver é sempre o mais recente do repositório NVIDIA (sem branch fixo); o branch instalado aparece no log e no relatório.
 - Se o **driver NVIDIA** estiver ausente, instala o `nvidia-open` (com os headers do kernel) e pede reboot, com código de saída `4`. Rodando sozinho, o próprio módulo avisa e reinicia o servidor em 60 segundos. Avisa se o Secure Boot estiver habilitado, porque ele pode impedir o carregamento do módulo do driver.
 - **Fabric Manager** (só em servidores com NVSwitch: H100, H200 e B300 SXM): no Blackwell, garante primeiro as dependências do NVLSM (`rdma-core`, `infiniband-diags` com o `ibstat`, módulo `ib_umad`); instala o Fabric Manager na mesma versão do driver (mais NVSDM e NVLSM no Blackwell), ativa o serviço e espera o treinamento do NVLink concluir (até `FM_WAIT_MAX`, 10 minutos). Se o repositório não tiver Fabric Manager para a versão do driver, realinha driver e Fabric Manager pelo repositório NVIDIA e reinicia o servidor (código `4`). Se mesmo assim o fabric não concluir, registra `NAO EXECUTADO` com a causa: sem o fabric, o CUDA não inicializa e os testes dariam falsas reprovações.
 - Configura o repositório oficial NVIDIA CUDA e instala o **CUDA Toolkit** e a **NCCL** na versão alinhada ao CUDA suportado pelo driver (mínimo 12.8). Remove o `nvidia-cuda-toolkit` do Ubuntu, que não suporta Blackwell.
@@ -399,7 +401,7 @@ Atualizações de BIOS e trocas de slot no servidor do cliente devem ser combina
 ├── dcgm/                               # JSON de cada nível e log do Módulo 2
 ├── stress/                             # CSV de telemetria e log do kernel (Módulo 4)
 ├── benchmark/                          # Saídas e resumos do NCCL e do vLLM, dataset, nccl-tests
-├── logs/                               # Log de execução do NCCL e log completo do vLLM
+├── logs/                               # Log de execução do NCCL, log completo do vLLM e erros das instalações do Módulo 1 (01_instalacoes/)
 └── relatorios/                         # Relatório final, pacote .tar.gz, log do orquestrador e registro de baseline
 ```
 
@@ -441,6 +443,7 @@ Constantes no início de cada script:
 | `VLLM_IMAGE` | 05 | `vllm/vllm-openai:v0.34.0` | Imagem do vLLM |
 | `VLLM_MODEL` | 05 | `meta-llama/Llama-3.3-70B-Instruct` | Modelo do benchmark (restrito: a conta do token precisa ter acesso) |
 | `FM_WAIT_MAX` | 01 | `600` | Tempo máximo, em segundos, esperando o Fabric Manager concluir o treinamento do NVLink |
+| `NVSMI_TIMEOUT` / `COLLECT_TIMEOUT` | 01 (variável de ambiente) | `60` / `120` | Tempo máximo, em segundos, de cada chamada do `nvidia-smi` e de cada coleta do inventário (inclui o SEL do BMC). Evita que uma GPU travada pare a homologação |
 | `APT_LOCK_WAIT` | 01 | `600` | Tempo máximo, em segundos, esperando uma instalação em andamento liberar o apt |
 | `MIN_ROOT_FREE_GB` | 01 | `25` | Espaço livre na raiz abaixo do qual a instalação de pacotes gera aviso |
 | `VLLM_MIN_VRAM_GB` | 05 (variável de ambiente) | `160` | Memória somada mínima, em GB, das GPUs usadas pelo vLLM |

@@ -893,7 +893,7 @@ NCCLT_COMMIT=$(grep -m1 "nccl-tests: commit" "${NCCL_SUM:-/dev/null}" 2>/dev/nul
     echo "------------------------------------------------------------------"
     echo "VERSOES"
     echo "------------------------------------------------------------------"
-    echo "  Driver NVIDIA: ${DRIVER_VER:-?} (CUDA suportado pelo driver: ${DRIVER_CUDA:-?}) | CUDA Toolkit: ${CUDA_VER:-?} | NCCL: ${NCCL_VER:-?}"
+    echo "  Driver NVIDIA: ${DRIVER_VER:-?} (branch ${DRIVER_VER%%.*}; sem branch fixo: o mais recente do repositorio na instalacao; CUDA suportado pelo driver: ${DRIVER_CUDA:-?}) | CUDA Toolkit: ${CUDA_VER:-?} | NCCL: ${NCCL_VER:-?}"
     echo "  DCGM: ${DCGM_VER:-?}"
     echo "  vLLM: ${VLLM_IMG:-?}"
     echo "  nccl-tests: ${NCCLT_COMMIT:-?}"

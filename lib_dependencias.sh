@@ -89,7 +89,7 @@ dep_faltando() {
 # Instalacao via apt (com uma nova tentativa apos apt-get update)
 # ------------------------------------------------------------------------------
 dep_apt_install() {
-    local logf="/tmp/gpu-homolog-apt-$(echo "$*" | tr -c 'A-Za-z0-9.+-' '_' | head -c 60).log"
+    local logf="${DEP_LOG_DIR:-/tmp}/gpu-homolog-apt-$(echo "$*" | tr -c 'A-Za-z0-9.+-' '_' | head -c 60).log"
     if $_DEP_SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y "$@" > "$logf" 2>&1; then
         DEP_LAST_ERR=""; return 0
     fi
